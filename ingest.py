@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-RPDC Terminal - Motor de ingesta v0.2
+RPDC Terminal - Motor de ingesta v0.3
 RSS + GDELT  ->  IA (Gemini / Groq con fallback)  ->  Supabase `news_wire` + `geo_events`
 
-Uso local:
-    cp .env.example .env   # rellena las claves
-    DRY_RUN=1 python ingest.py     # no escribe en la BD, solo imprime
-    python ingest.py               # ejecución real
+Mejoras v0.3:
+- Genera `cluster_key` normalizado en `ai_meta` para agrupar noticias repetidas del mismo evento.
+- Espacia las consultas a GDELT (20s entre queries + backoff progresivo) y trata el 429 puntual de GDELT
+  sin ensuciar el estado global si las fuentes principales RSS responden bien.
+- Sincroniza automáticamente eventos geolocalizados hacia `geo_events`.
 """
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import feedparser
 import requests
 
-try:  # .env solo para uso local; en GitHub Actions vienen de los secrets
+try:
     from dotenv import load_dotenv
 
     load_dotenv()
@@ -38,37 +39,31 @@ log = logging.getLogger("ingest")
 # --------------------------------------------------------------------------
 # CONFIGURACIÓN
 # --------------------------------------------------------------------------
-# filter=True -> feed generalista: solo pasan items con palabras clave de RPDC.
-# OJO: verifica que estas URLs siguen vivas antes de fiarte (los medios las cambian).
 FEEDS = [
     {"name": "Yonhap NK", "url": "https://en.yna.co.kr/RSS/nk.xml", "filter": False},
     {"name": "Yonhap", "url": "https://en.yna.co.kr/RSS/news.xml", "filter": True},
     {"name": "Daily NK", "url": "https://www.dailynk.com/english/feed/", "filter": False},
-    # 38 North devuelve 403 (bloquea bots). Descomenta si algún día lo permiten:
-    # {"name": "38 North", "url": "https://www.38north.org/feed/", "filter": False},
-    # {"name": "KCNA Watch", "url": "<añade aquí el feed que verifiques>", "filter": False},
 ]
 
-# GDELT DOC 2.0. Límite oficial: ~1 petición cada 5 s.
 GDELT_QUERIES = [
     ("GDELT NK-China", '("North Korea" OR DPRK OR Pyongyang) (China OR Beijing OR Chinese)'),
     ("GDELT NK", '("North Korea" OR DPRK OR Pyongyang) (missile OR launch OR sanctions OR Kim)'),
 ]
-GDELT_TIMESPAN = os.getenv("GDELT_TIMESPAN", "3h")  # solapa con ejecuciones anteriores; el dedupe evita repetidos
+GDELT_TIMESPAN = os.getenv("GDELT_TIMESPAN", "3h")
+GDELT_GAP_SECONDS = int(os.getenv("GDELT_GAP_SECONDS", "20"))
 
 KEYWORDS = re.compile(
     r"north korea|dprk|pyongyang|kim jong|korean peninsula|kcna|북한|조선",
     re.IGNORECASE,
 )
 
-MAX_NEW_PER_RUN = int(os.getenv("MAX_NEW_PER_RUN", "40"))  # protege la cuota gratuita de IA
+MAX_NEW_PER_RUN = int(os.getenv("MAX_NEW_PER_RUN", "40"))
 AI_BATCH_SIZE = 8
 AI_ORDER = [p.strip() for p in os.getenv("AI_ORDER", "gemini,groq").split(",") if p.strip()]
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 DRY_RUN = os.getenv("DRY_RUN") == "1"
 HTTP_TIMEOUT = 20
-UA = {"User-Agent": "rpdc-terminal/0.2 (+osint research; contact via repo)"}
 BROWSER_UA = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
     "Accept": "application/rss+xml, application/xml, text/xml, */*",
@@ -79,7 +74,6 @@ CATEGORIES = {
     "POLITICS_INTERNAL", "HUMAN_RIGHTS", "OTHER",
 }
 BILATERAL = {"CN", "RU", "US", "KR", "JP", "UN", "NONE"}
-# alert_level como entero 0-3. Si tu columna es texto/enum, cambia ALERT_MAP.
 ALERT_MAP = {0: 0, 1: 1, 2: 2, 3: 3}
 
 SYSTEM_PROMPT = """Eres analista OSINT especializado en Corea del Norte (RPDC).
@@ -99,9 +93,18 @@ No inventes datos que no estén en el título o el snippet."""
 
 
 # --------------------------------------------------------------------------
-# UTILIDADES
+# UTILIDADES Y DEDUPLICACIÓN / CLUSTERING
 # --------------------------------------------------------------------------
 _TRACKING = {"fbclid", "gclid", "ref", "ref_src", "cmpid", "mc_cid", "mc_eid"}
+
+_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has",
+    "have", "in", "into", "is", "it", "its", "of", "on", "or", "over", "says",
+    "said", "that", "the", "their", "to", "up", "via", "with", "after", "amid",
+    "north", "korea", "korean", "dprk", "pyongyang",
+    "de", "del", "la", "las", "el", "los", "en", "y", "por", "para", "con",
+    "un", "una", "se", "al", "lo", "su", "sus", "corea", "norte", "rpdc",
+}
 
 
 def normalize_url(url: str) -> str:
@@ -119,6 +122,18 @@ def url_hash(url: str) -> str:
     return hashlib.sha256(normalize_url(url).encode()).hexdigest()[:32]
 
 
+def cluster_key(title: str) -> str:
+    """Clave normalizada para agrupar noticias repetidas sobre el mismo suceso."""
+    t = re.sub(r"\[[^\]]*\]|\([^\)]*\)", " ", (title or "").lower())
+    t = re.sub(r"^(yonhap|daily nk|kcna|reuters|ap|afp|urgent|lead|update)\s*[:\-–—]\s*", "", t)
+    t = re.sub(r"[^a-z0-9áéíóúüñ\s]", " ", t)
+    tokens = [w for w in t.split() if len(w) > 2 and w not in _STOPWORDS]
+    top_tokens = sorted(set(tokens))[:6]
+    if not top_tokens:
+        return hashlib.sha256((title or "").strip().lower().encode()).hexdigest()[:16]
+    return hashlib.sha256(" ".join(top_tokens).encode()).hexdigest()[:16]
+
+
 def clean_text(raw: str, limit: int = 600) -> str:
     text = re.sub(r"<[^>]+>", " ", raw or "")
     text = html.unescape(re.sub(r"\s+", " ", text)).strip()
@@ -131,11 +146,12 @@ def utcnow_iso() -> str:
 
 def make_article(source: str, url: str, title: str, snippet: str, published_iso: str | None, lang: str | None):
     url = normalize_url(url)
+    clean_t = clean_text(title, 300)
     return {
         "source": source,
         "url": url,
         "url_hash": url_hash(url),
-        "title": clean_text(title, 300),
+        "title": clean_t,
         "snippet": clean_text(snippet),
         "published_at": published_iso or utcnow_iso(),
         "lang": lang,
@@ -168,22 +184,24 @@ def fetch_gdelt(name: str, query: str) -> list[dict]:
         "query": query,
         "mode": "ArtList",
         "format": "json",
-        "maxrecords": 75,
+        "maxrecords": 45,
         "sort": "DateDesc",
         "timespan": GDELT_TIMESPAN,
     }
     r = None
-    for wait in (0, 15, 30):  # GDELT limita fuerte: reintenta esperando
+    for wait in (0, 20, 40):
         if wait:
-            log.info("GDELT 429, espero %ds y reintento", wait)
+            log.info("GDELT 429 en %s, espero %ds y reintento", name, wait)
             time.sleep(wait)
         r = requests.get("https://api.gdeltproject.org/api/v2/doc/doc", params=params, headers=BROWSER_UA, timeout=HTTP_TIMEOUT)
         if r.status_code != 429:
             break
+    if r is not None and r.status_code == 429:
+        raise RuntimeError("GDELT_RATE_LIMITED_429")
     r.raise_for_status()
     try:
         data = r.json()
-    except ValueError:  # GDELT devuelve texto plano cuando la query es inválida o hay límite
+    except ValueError:
         raise RuntimeError(f"GDELT respuesta no JSON: {r.text[:200]!r}")
     out = []
     for a in data.get("articles", []):
@@ -198,27 +216,32 @@ def fetch_gdelt(name: str, query: str) -> list[dict]:
 
 
 def collect_articles() -> tuple[list[dict], dict]:
-    """Devuelve (articulos, estado_por_fuente). Una fuente caída no tumba el resto."""
     articles: list[dict] = []
     sources: dict[str, dict] = {}
 
-    def record(name: str, fn, *args) -> None:
+    def record(name: str, fn, *args, optional: bool = False) -> None:
         try:
             got = fn(*args)
             log.info("%-18s %3d items", name, len(got))
             articles.extend(got)
-            sources[name] = {"ok": True, "items": len(got)}
+            sources[name] = {"ok": True, "items": len(got), "optional": optional}
         except Exception as exc:
-            log.warning("%s falló: %s", name, exc)
-            sources[name] = {"ok": False, "items": 0, "error": str(exc)[:200]}
+            err_msg = str(exc)[:200]
+            if optional and "GDELT_RATE_LIMITED_429" in err_msg:
+                log.info("%s omitido por límite 429 de GDELT (fuente secundaria)", name)
+                sources[name] = {"ok": True, "items": 0, "optional": True, "rate_limited": True}
+            else:
+                log.warning("%s falló: %s", name, exc)
+                sources[name] = {"ok": False, "items": 0, "optional": optional, "error": err_msg}
 
     for feed in FEEDS:
-        record(feed["name"], fetch_rss, feed)
+        record(feed["name"], fetch_rss, feed, optional=False)
+
     gdelt_queries = [] if os.getenv("ENABLE_GDELT", "1") == "0" else GDELT_QUERIES
     for i, (name, query) in enumerate(gdelt_queries):
-        if i:
-            time.sleep(8)  # respeta el límite de GDELT
-        record(name, fetch_gdelt, name, query)
+        time.sleep(GDELT_GAP_SECONDS if i else 5)
+        record(name, fetch_gdelt, name, query, optional=True)
+
     return articles, sources
 
 
@@ -235,7 +258,6 @@ def get_supabase():
 
 
 def filter_existing(sb, articles: list[dict]) -> list[dict]:
-    """Quita los ya guardados ANTES de gastar cuota de IA."""
     seen: set[str] = set()
     hashes = [a["url_hash"] for a in articles]
     for i in range(0, len(hashes), 50):
@@ -251,7 +273,6 @@ def insert_rows(sb, rows: list[dict]) -> None:
 
 
 def build_geo_payloads(sb, rows: list[dict]) -> list[dict]:
-    """Construye los registros válidos para `geo_events` a partir de filas con coordenadas."""
     candidates: list[tuple[dict, str, float, float]] = []
     for r in rows:
         if not r.get("is_relevant"):
@@ -300,7 +321,6 @@ def build_geo_payloads(sb, rows: list[dict]) -> list[dict]:
 
 
 def sync_geo_events(sb, rows: list[dict]) -> int:
-    """Inserta en `geo_events` los artículos insertados que tengan coordenadas válidas."""
     payloads = build_geo_payloads(sb, rows)
     if not payloads:
         return 0
@@ -318,7 +338,7 @@ def _post_with_retry(url: str, **kw) -> requests.Response:
         if r.status_code == 429 and attempt == 0:
             time.sleep(15)
             continue
-        if not r.ok:  # incluye el mensaje real del proveedor para poder diagnosticar
+        if not r.ok:
             raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
         return r
     raise RuntimeError("unreachable")
@@ -352,7 +372,7 @@ def call_groq(payload: str) -> str:
         ],
     }
     if "gpt-oss" in GROQ_MODEL:
-        body["reasoning_effort"] = "low"  # más rápido y barato para clasificar
+        body["reasoning_effort"] = "low"
     r = _post_with_retry(
         "https://api.groq.com/openai/v1/chat/completions",
         headers={"Authorization": f"Bearer {key}"},
@@ -372,7 +392,6 @@ def _num(v, lo, hi, default=0.0):
 
 
 def validate_item(it: dict) -> dict:
-    """Nunca confíes en la salida del LLM: fuerza valores válidos."""
     cat = str(it.get("category", "OTHER")).upper()
     bil = str(it.get("bilateral_tag", "NONE")).upper()
     alert = int(round(_num(it.get("alert_level"), 0, 3, 0)))
@@ -418,11 +437,12 @@ def classify_batch(batch: list[dict]) -> tuple[dict[str, dict], str]:
 # PIPELINE
 # --------------------------------------------------------------------------
 def build_row(article: dict, ai: dict, provider: str) -> dict:
+    final_title = ai["title_es"] or article["title"]
     return {
         "source": article["source"],
         "url": article["url"],
         "url_hash": article["url_hash"],
-        "title": ai["title_es"] or article["title"],
+        "title": final_title,
         "summary": ai["summary_es"] or article["snippet"],
         "published_at": article["published_at"],
         "lang": article["lang"],
@@ -437,12 +457,12 @@ def build_row(article: dict, ai: dict, provider: str) -> dict:
             "place": ai["place"],
             "lat": ai["lat"],
             "lon": ai["lon"],
+            "cluster_key": cluster_key(final_title),
         },
     }
 
 
 def log_run(sb, run: dict) -> None:
-    """Latido: guarda una fila por ejecución en ingest_runs. Nunca rompe la ejecución."""
     if DRY_RUN or sb is None:
         return
     try:
@@ -454,15 +474,18 @@ def log_run(sb, run: dict) -> None:
 def run_pipeline(sb, run: dict) -> None:
     articles, sources = collect_articles()
     run["sources"] = sources
-    failed_sources = [n for n, st in sources.items() if not st["ok"]]
-    if sources and len(failed_sources) == len(sources):
-        run["status"], run["error"] = "error", "Ninguna fuente respondió"
+    primary_sources = [n for n, st in sources.items() if not st.get("optional")]
+    failed_primary = [n for n in primary_sources if not sources[n]["ok"]]
+    failed_any = [n for n, st in sources.items() if not st["ok"]]
+
+    if primary_sources and len(failed_primary) == len(primary_sources):
+        run["status"], run["error"] = "error", "Ninguna fuente principal respondió"
         log.error(run["error"])
         return
-    if failed_sources:
+    if failed_any:
         run["status"] = "partial"
 
-    unique = list({a["url_hash"]: a for a in articles}.values())  # dedupe dentro de la ejecución
+    unique = list({a["url_hash"]: a for a in articles}.values())
     run["seen"] = len(unique)
     log.info("Recolectados %d, únicos %d", len(articles), len(unique))
 
@@ -488,9 +511,9 @@ def run_pipeline(sb, run: dict) -> None:
             continue
         for art in batch:
             ai = results.get(art["url_hash"])
-            if ai:  # si la IA omitió un item, no se guarda y se reintenta luego
+            if ai:
                 rows.append(build_row(art, ai, provider))
-        time.sleep(2)  # cortesía con el rate limit gratuito
+        time.sleep(2)
 
     relevant = sum(r["is_relevant"] for r in rows)
     log.info("Clasificados %d (%d relevantes)", len(rows), relevant)
@@ -504,11 +527,6 @@ def run_pipeline(sb, run: dict) -> None:
     if DRY_RUN:
         for r in rows:
             print(json.dumps(r, ensure_ascii=False, indent=2))
-        geo_preview = build_geo_payloads(sb, rows)
-        if geo_preview:
-            print("--- GEO_EVENTS PREVIEW ---")
-            for g in geo_preview:
-                print(json.dumps(g, ensure_ascii=False, indent=2))
     elif rows:
         insert_rows(sb, rows)
         run["inserted"] = len(rows)
@@ -547,7 +565,7 @@ def main() -> None:
     run["finished_at"] = utcnow_iso()
     log_run(sb, run)
     if run["status"] == "error":
-        sys.exit(1)  # que GitHub Actions marque el run en rojo
+        sys.exit(1)
 
 
 if __name__ == "__main__":
