@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """
-RPDC Terminal - Motor de ingesta v0.3
+RPDC Terminal - Motor de ingesta v0.4
 RSS + GDELT  ->  IA (Gemini / Groq con fallback)  ->  Supabase `news_wire` + `geo_events`
 
-Mejoras v0.3:
-- Genera `cluster_key` normalizado en `ai_meta` para agrupar noticias repetidas del mismo evento.
-- Espacia las consultas a GDELT (20s entre queries + backoff progresivo) y trata el 429 puntual de GDELT
-  sin ensuciar el estado global si las fuentes principales RSS responden bien.
-- Sincroniza automáticamente eventos geolocalizados hacia `geo_events`.
+Mejoras v0.4:
+- Prompt geográfico estricto: evita asignar Seoul/Washington a lanzamientos de misiles o eventos internos de la RPDC.
+- Deduplicación pre-IA por similitud de título dentro de la misma ejecución para ahorrar tokens.
+- Espaciado de 20s entre consultas de GDELT para evitar 429 innecesarios.
+- Sincronización automática hacia `geo_events`.
 """
 from __future__ import annotations
 
+import difflib
 import hashlib
 import html
 import json
@@ -87,13 +88,14 @@ Devuelve SOLO un objeto JSON con la forma {"items":[...]}, un elemento por artí
 - bilateral_tag: país/actor externo principal de la noticia: CN, RU, US, KR, JP, UN o NONE
 - sentiment_score: número de -1.0 a 1.0 (-1 = hostil/escalada, 0 = neutro, 1 = cooperación/distensión)
 - alert_level: entero 0 a 3 (0 = informativo, 1 = a vigilar, 2 = relevante, 3 = crítico: lanzamiento de misil, prueba nuclear, incidente armado)
-- place: lugar donde OCURRE el hecho (no donde se informa ni la sede del medio), en inglés, ej. "Pyongyang"; null si no hay lugar concreto o es un resumen/boletín
+- place: lugar físico donde OCURRE el evento en sí (en inglés, ej. "Pyongyang", "Sohae", "Dandong", "Sea of Japan").
+  REGLA ESTRICTA: NUNCA pongas "Seoul" ni "Washington" solo porque el ejército surcoreano o el Pentágono anuncien un lanzamiento de misil norcoreano. Si el misil sale de Corea del Norte y no se especifica base, usa "Pyongyang" o null. Pon null si es una declaración diplomática genérica sin sede física clara.
 - lat, lon: coordenadas decimales aproximadas de ese lugar, o null si place es null o no estás seguro
 No inventes datos que no estén en el título o el snippet."""
 
 
 # --------------------------------------------------------------------------
-# UTILIDADES Y DEDUPLICACIÓN / CLUSTERING
+# UTILIDADES Y DEDUPLICACIÓN
 # --------------------------------------------------------------------------
 _TRACKING = {"fbclid", "gclid", "ref", "ref_src", "cmpid", "mc_cid", "mc_eid"}
 
@@ -122,13 +124,15 @@ def url_hash(url: str) -> str:
     return hashlib.sha256(normalize_url(url).encode()).hexdigest()[:32]
 
 
-def cluster_key(title: str) -> str:
-    """Clave normalizada para agrupar noticias repetidas sobre el mismo suceso."""
+def clean_title_tokens(title: str) -> list[str]:
     t = re.sub(r"\[[^\]]*\]|\([^\)]*\)", " ", (title or "").lower())
     t = re.sub(r"^(yonhap|daily nk|kcna|reuters|ap|afp|urgent|lead|update)\s*[:\-–—]\s*", "", t)
     t = re.sub(r"[^a-z0-9áéíóúüñ\s]", " ", t)
-    tokens = [w for w in t.split() if len(w) > 2 and w not in _STOPWORDS]
-    top_tokens = sorted(set(tokens))[:6]
+    return [w for w in t.split() if len(w) > 2 and w not in _STOPWORDS]
+
+
+def cluster_key(title: str) -> str:
+    top_tokens = sorted(set(clean_title_tokens(title)))[:6]
     if not top_tokens:
         return hashlib.sha256((title or "").strip().lower().encode()).hexdigest()[:16]
     return hashlib.sha256(" ".join(top_tokens).encode()).hexdigest()[:16]
@@ -156,6 +160,22 @@ def make_article(source: str, url: str, title: str, snippet: str, published_iso:
         "published_at": published_iso or utcnow_iso(),
         "lang": lang,
     }
+
+
+def dedupe_in_memory(articles: list[dict]) -> list[dict]:
+    """Elimina URLs idénticas y clones casi iguales dentro de la misma tanda antes de llamar a la IA."""
+    by_url = list({a["url_hash"]: a for a in articles}.values())
+    by_url.sort(key=lambda a: a["published_at"], reverse=True)
+    kept: list[dict] = []
+    kept_norms: list[str] = []
+    for art in by_url:
+        norm = " ".join(clean_title_tokens(art["title"]))
+        if norm and any(difflib.SequenceMatcher(None, norm, prev).ratio() >= 0.86 for prev in kept_norms):
+            continue
+        kept.append(art)
+        if norm:
+            kept_norms.append(norm)
+    return kept
 
 
 # --------------------------------------------------------------------------
@@ -272,6 +292,16 @@ def insert_rows(sb, rows: list[dict]) -> None:
         sb.table("news_wire").upsert(rows[i : i + 50], on_conflict="url_hash", ignore_duplicates=True).execute()
 
 
+def is_false_reporting_capital(title: str, place: str) -> bool:
+    """Evita geolocalizar en Seúl/Washington un disparo de misil norcoreano."""
+    p = place.strip().lower()
+    t = title.lower()
+    if p in {"seoul", "seúl", "washington", "tokyo", "tokio"}:
+        if any(k in t for k in ("dispara", "misil", "proyectil", "prueba nuclear", "launches", "missile", "projectile")):
+            return True
+    return False
+
+
 def build_geo_payloads(sb, rows: list[dict]) -> list[dict]:
     candidates: list[tuple[dict, str, float, float]] = []
     for r in rows:
@@ -282,12 +312,15 @@ def build_geo_payloads(sb, rows: list[dict]) -> list[dict]:
         lat = meta.get("lat")
         lon = meta.get("lon")
         if place and lat is not None and lon is not None:
+            clean_p = clean_text(str(place), 120)
+            if is_false_reporting_capital(r["title"], clean_p):
+                continue
             try:
                 f_lat, f_lon = float(lat), float(lon)
             except (TypeError, ValueError):
                 continue
             if -90.0 <= f_lat <= 90.0 and -180.0 <= f_lon <= 180.0:
-                candidates.append((r, clean_text(str(place), 120), f_lat, f_lon))
+                candidates.append((r, clean_p, f_lat, f_lon))
 
     if not candidates:
         return []
@@ -485,9 +518,9 @@ def run_pipeline(sb, run: dict) -> None:
     if failed_any:
         run["status"] = "partial"
 
-    unique = list({a["url_hash"]: a for a in articles}.values())
+    unique = dedupe_in_memory(articles)
     run["seen"] = len(unique)
-    log.info("Recolectados %d, únicos %d", len(articles), len(unique))
+    log.info("Recolectados %d, únicos tras filtro %d", len(articles), len(unique))
 
     new = unique if DRY_RUN else filter_existing(sb, unique)
     new.sort(key=lambda a: a["published_at"], reverse=True)
