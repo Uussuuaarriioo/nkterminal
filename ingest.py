@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-RPDC Terminal - Motor de ingesta v0.1
-RSS + GDELT  ->  IA (Gemini / Groq con fallback)  ->  Supabase `news_wire`
+RPDC Terminal - Motor de ingesta v0.2
+RSS + GDELT  ->  IA (Gemini / Groq con fallback)  ->  Supabase `news_wire` + `geo_events`
 
 Uso local:
     cp .env.example .env   # rellena las claves
@@ -68,7 +68,7 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 DRY_RUN = os.getenv("DRY_RUN") == "1"
 HTTP_TIMEOUT = 20
-UA = {"User-Agent": "rpdc-terminal/0.1 (+osint research; contact via repo)"}
+UA = {"User-Agent": "rpdc-terminal/0.2 (+osint research; contact via repo)"}
 BROWSER_UA = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
     "Accept": "application/rss+xml, application/xml, text/xml, */*",
@@ -248,6 +248,65 @@ def filter_existing(sb, articles: list[dict]) -> list[dict]:
 def insert_rows(sb, rows: list[dict]) -> None:
     for i in range(0, len(rows), 50):
         sb.table("news_wire").upsert(rows[i : i + 50], on_conflict="url_hash", ignore_duplicates=True).execute()
+
+
+def build_geo_payloads(sb, rows: list[dict]) -> list[dict]:
+    """Construye los registros válidos para `geo_events` a partir de filas con coordenadas."""
+    candidates: list[tuple[dict, str, float, float]] = []
+    for r in rows:
+        if not r.get("is_relevant"):
+            continue
+        meta = r.get("ai_meta") or {}
+        place = meta.get("place")
+        lat = meta.get("lat")
+        lon = meta.get("lon")
+        if place and lat is not None and lon is not None:
+            try:
+                f_lat, f_lon = float(lat), float(lon)
+            except (TypeError, ValueError):
+                continue
+            if -90.0 <= f_lat <= 90.0 and -180.0 <= f_lon <= 180.0:
+                candidates.append((r, clean_text(str(place), 120), f_lat, f_lon))
+
+    if not candidates:
+        return []
+
+    id_by_hash: dict[str, int] = {}
+    if not DRY_RUN and sb is not None:
+        hashes = list({c[0]["url_hash"] for c in candidates})
+        for i in range(0, len(hashes), 50):
+            chunk = hashes[i : i + 50]
+            res = sb.table("news_wire").select("id, url_hash").in_("url_hash", chunk).execute()
+            for row in res.data or []:
+                if row.get("url_hash") and row.get("id") is not None:
+                    id_by_hash[row["url_hash"]] = row["id"]
+
+    payloads: list[dict] = []
+    for art, place, f_lat, f_lon in candidates:
+        news_id = id_by_hash.get(art["url_hash"])
+        if not DRY_RUN and news_id is None:
+            continue
+        payloads.append({
+            "news_id": news_id,
+            "title": art["title"],
+            "location_name": place,
+            "lat": f_lat,
+            "lon": f_lon,
+            "event_type": art.get("category") or "OTHER",
+            "alert_level": int(art.get("alert_level") or 0),
+            "event_date": art["published_at"],
+        })
+    return payloads
+
+
+def sync_geo_events(sb, rows: list[dict]) -> int:
+    """Inserta en `geo_events` los artículos insertados que tengan coordenadas válidas."""
+    payloads = build_geo_payloads(sb, rows)
+    if not payloads:
+        return 0
+    for i in range(0, len(payloads), 50):
+        sb.table("geo_events").insert(payloads[i : i + 50]).execute()
+    return len(payloads)
 
 
 # --------------------------------------------------------------------------
@@ -445,10 +504,21 @@ def run_pipeline(sb, run: dict) -> None:
     if DRY_RUN:
         for r in rows:
             print(json.dumps(r, ensure_ascii=False, indent=2))
+        geo_preview = build_geo_payloads(sb, rows)
+        if geo_preview:
+            print("--- GEO_EVENTS PREVIEW ---")
+            for g in geo_preview:
+                print(json.dumps(g, ensure_ascii=False, indent=2))
     elif rows:
         insert_rows(sb, rows)
         run["inserted"] = len(rows)
         log.info("Insertados %d en news_wire", len(rows))
+        try:
+            geo_n = sync_geo_events(sb, rows)
+            if geo_n:
+                log.info("Registrados %d eventos en geo_events", geo_n)
+        except Exception as exc:
+            log.warning("No se pudo sincronizar geo_events: %s", exc)
 
     if failed_batches:
         run["status"] = "partial"
