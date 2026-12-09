@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
 """
-RPDC Terminal - Motor de ingesta v0.4
-RSS + GDELT  ->  IA (Gemini / Groq con fallback)  ->  Supabase `news_wire` + `geo_events`
-
-Mejoras v0.4:
-- Prompt geográfico estricto: evita asignar Seoul/Washington a lanzamientos de misiles o eventos internos de la RPDC.
-- Deduplicación pre-IA por similitud de título dentro de la misma ejecución para ahorrar tokens.
-- Espaciado de 20s entre consultas de GDELT para evitar 429 innecesarios.
-- Sincronización automática hacia `geo_events`.
+RPDC Terminal - Motor de ingesta v0.5
+RSS + GDELT -> IA (Gemini / Groq) -> Supabase `news_wire` + `geo_events`
++ Sincronización de `market_indicators` (Frankfurter FX + menciones KPW/won en noticias)
++ Sincronización de `tracked_entities` (OpenSanctions RPDC) y cruce con noticias.
 """
 from __future__ import annotations
 
+import csv
 import difflib
 import hashlib
 import html
+import io
 import json
 import logging
 import os
@@ -37,9 +35,6 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("ingest")
 
-# --------------------------------------------------------------------------
-# CONFIGURACIÓN
-# --------------------------------------------------------------------------
 FEEDS = [
     {"name": "Yonhap NK", "url": "https://en.yna.co.kr/RSS/nk.xml", "filter": False},
     {"name": "Yonhap", "url": "https://en.yna.co.kr/RSS/news.xml", "filter": True},
@@ -64,10 +59,10 @@ AI_ORDER = [p.strip() for p in os.getenv("AI_ORDER", "gemini,groq").split(",") i
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 DRY_RUN = os.getenv("DRY_RUN") == "1"
-HTTP_TIMEOUT = 20
+HTTP_TIMEOUT = 25
 BROWSER_UA = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
-    "Accept": "application/rss+xml, application/xml, text/xml, */*",
+    "Accept": "application/rss+xml, application/xml, text/xml, text/csv, application/json, */*",
 }
 
 CATEGORIES = {
@@ -93,10 +88,6 @@ Devuelve SOLO un objeto JSON con la forma {"items":[...]}, un elemento por artí
 - lat, lon: coordenadas decimales aproximadas de ese lugar, o null si place es null o no estás seguro
 No inventes datos que no estén en el título o el snippet."""
 
-
-# --------------------------------------------------------------------------
-# UTILIDADES Y DEDUPLICACIÓN
-# --------------------------------------------------------------------------
 _TRACKING = {"fbclid", "gclid", "ref", "ref_src", "cmpid", "mc_cid", "mc_eid"}
 
 _STOPWORDS = {
@@ -163,7 +154,6 @@ def make_article(source: str, url: str, title: str, snippet: str, published_iso:
 
 
 def dedupe_in_memory(articles: list[dict]) -> list[dict]:
-    """Elimina URLs idénticas y clones casi iguales dentro de la misma tanda antes de llamar a la IA."""
     by_url = list({a["url_hash"]: a for a in articles}.values())
     by_url.sort(key=lambda a: a["published_at"], reverse=True)
     kept: list[dict] = []
@@ -178,9 +168,6 @@ def dedupe_in_memory(articles: list[dict]) -> list[dict]:
     return kept
 
 
-# --------------------------------------------------------------------------
-# FUENTES
-# --------------------------------------------------------------------------
 def fetch_rss(feed: dict) -> list[dict]:
     r = requests.get(feed["url"], headers=BROWSER_UA, timeout=HTTP_TIMEOUT)
     r.raise_for_status()
@@ -219,10 +206,7 @@ def fetch_gdelt(name: str, query: str) -> list[dict]:
     if r is not None and r.status_code == 429:
         raise RuntimeError("GDELT_RATE_LIMITED_429")
     r.raise_for_status()
-    try:
-        data = r.json()
-    except ValueError:
-        raise RuntimeError(f"GDELT respuesta no JSON: {r.text[:200]!r}")
+    data = r.json()
     out = []
     for a in data.get("articles", []):
         if not a.get("url") or not a.get("title"):
@@ -265,9 +249,6 @@ def collect_articles() -> tuple[list[dict], dict]:
     return articles, sources
 
 
-# --------------------------------------------------------------------------
-# SUPABASE
-# --------------------------------------------------------------------------
 def get_supabase():
     from supabase import create_client
 
@@ -293,7 +274,6 @@ def insert_rows(sb, rows: list[dict]) -> None:
 
 
 def is_false_reporting_capital(title: str, place: str) -> bool:
-    """Evita geolocalizar en Seúl/Washington un disparo de misil norcoreano."""
     p = place.strip().lower()
     t = title.lower()
     if p in {"seoul", "seúl", "washington", "tokyo", "tokio"}:
@@ -362,9 +342,172 @@ def sync_geo_events(sb, rows: list[dict]) -> int:
     return len(payloads)
 
 
-# --------------------------------------------------------------------------
-# IA: Gemini -> Groq (fallback)
-# --------------------------------------------------------------------------
+def sync_market_indicators(sb, rows: list[dict]) -> int:
+    if DRY_RUN or sb is None:
+        return 0
+    now_iso = utcnow_iso()
+    records: list[dict] = []
+
+    try:
+        r = requests.get(
+            "https://api.frankfurter.dev/v1/latest",
+            params={"base": "USD", "symbols": "KRW,CNY,JPY"},
+            headers=BROWSER_UA,
+            timeout=15,
+        )
+        r.raise_for_status()
+        rates = (r.json() or {}).get("rates") or {}
+        for sym, lbl, unit in [
+            ("USD_KRW", "Won surcoreano por USD", "KRW"),
+            ("USD_CNY", "Yuan chino por USD (frontera)", "CNY"),
+            ("USD_JPY", "Yen japonés por USD", "JPY"),
+        ]:
+            code = sym.split("_")[1]
+            if code in rates:
+                records.append({
+                    "symbol": sym,
+                    "label": lbl,
+                    "value": round(float(rates[code]), 2),
+                    "unit": unit,
+                    "source_name": "Frankfurter ECB",
+                    "recorded_at": now_iso,
+                })
+    except Exception as exc:
+        log.warning("No se pudo actualizar FX de referencia: %s", exc)
+
+    kpw_pattern = re.compile(r"(\d[\d,]{2,6})\s*(?:won|kpw)", re.IGNORECASE)
+    for art in rows:
+        txt = f"{art.get('title', '')} {art.get('summary', '')}"
+        m = kpw_pattern.search(txt)
+        if m:
+            try:
+                val = float(m.group(1).replace(",", ""))
+                if 100.0 <= val <= 500000.0:
+                    records.append({
+                        "symbol": "KPW_MENTION",
+                        "label": clean_text(art.get("title", ""), 80),
+                        "value": val,
+                        "unit": "KPW",
+                        "source_name": art.get("source", "Wire"),
+                        "recorded_at": art.get("published_at") or now_iso,
+                    })
+                    break
+            except ValueError:
+                pass
+
+    if not records:
+        return 0
+
+    for i in range(0, len(records), 50):
+        sb.table("market_indicators").upsert(
+            records[i : i + 50],
+            on_conflict="symbol,source_name,recorded_at",
+            ignore_duplicates=True,
+        ).execute()
+    return len(records)
+
+
+OPENSANCTIONS_URLS = [
+    "https://data.opensanctions.org/datasets/latest/kp_rusi_reports/targets.simple.csv",
+    "https://data.opensanctions.org/datasets/latest/sanctions/targets.simple.csv",
+]
+
+
+def _load_opensanctions_kp(limit_rows: int = 300) -> list[dict]:
+    for url in OPENSANCTIONS_URLS:
+        try:
+            r = requests.get(url, headers=BROWSER_UA, timeout=HTTP_TIMEOUT)
+            if not r.ok:
+                continue
+            reader = csv.DictReader(io.StringIO(r.text))
+            entities: list[dict] = []
+            for row in reader:
+                countries = (row.get("countries") or "").lower()
+                name = clean_text(row.get("name") or "", 140)
+                ent_id = (row.get("id") or "").strip()
+                if not name or not ent_id:
+                    continue
+                if "sanctions" in url or "kp" in countries.split(";"):
+                    schema = (row.get("schema") or "Entity").upper()
+                    etype = "ORG" if "COMPANY" in schema or "ORG" in schema else ("PER" if "PERSON" in schema else ("VESSEL" if "VESSEL" in schema else "ENTITY"))
+                    entities.append({
+                        "entity_key": ent_id[:80],
+                        "name": name,
+                        "entity_type": etype,
+                        "program": clean_text(row.get("datasets") or "OPENSANCTIONS", 80),
+                        "topics": clean_text(row.get("topics") or "", 120),
+                        "updated_at": utcnow_iso(),
+                    })
+                if len(entities) >= limit_rows:
+                    break
+            if entities:
+                return entities
+        except Exception as exc:
+            log.warning("Fuente OpenSanctions %s no disponible: %s", url, exc)
+
+    fallback_names = [
+        ("kp-komid", "Korea Mining Development Trading Corporation", "ORG", "UN/OFAC"),
+        ("kp-ftb", "Foreign Trade Bank of the DPRK", "ORG", "UN/OFAC"),
+        ("kp-rgb", "Reconnaissance General Bureau", "ORG", "US/EU"),
+        ("kp-tanchon", "Tanchon Commercial Bank", "ORG", "UN/OFAC"),
+        ("kp-nac", "National Aerospace Development Administration", "ORG", "UN/OFAC"),
+    ]
+    now_iso = utcnow_iso()
+    return [
+        {
+            "entity_key": k,
+            "name": n,
+            "entity_type": t,
+            "program": p,
+            "topics": "sanction",
+            "updated_at": now_iso,
+        }
+        for k, n, t, p in fallback_names
+    ]
+
+
+def sync_tracked_entities(sb, recent_rows: list[dict]) -> int:
+    if DRY_RUN or sb is None:
+        return 0
+
+    existing_res = sb.table("tracked_entities").select("id, entity_key, name, hit_count, last_hit_at").limit(400).execute()
+    existing_map = {row["entity_key"]: row for row in (existing_res.data or [])}
+
+    if len(existing_map) < 20:
+        fresh = _load_opensanctions_kp(limit_rows=300)
+        to_insert = []
+        for item in fresh:
+            if item["entity_key"] not in existing_map:
+                item["hit_count"] = 0
+                to_insert.append(item)
+        for i in range(0, len(to_insert), 50):
+            sb.table("tracked_entities").upsert(to_insert[i : i + 50], on_conflict="entity_key", ignore_duplicates=True).execute()
+        if to_insert:
+            existing_res = sb.table("tracked_entities").select("id, entity_key, name, hit_count, last_hit_at").limit(400).execute()
+            existing_map = {row["entity_key"]: row for row in (existing_res.data or [])}
+
+    matched_updates = 0
+    for art in recent_rows:
+        haystack = f"{art.get('title', '')} {art.get('summary', '')}".lower()
+        if not haystack.strip():
+            continue
+        for key, ent in existing_map.items():
+            ent_name = (ent.get("name") or "").lower().strip()
+            if len(ent_name) >= 6 and ent_name in haystack:
+                new_hits = int(ent.get("hit_count") or 0) + 1
+                sb.table("tracked_entities").update({
+                    "hit_count": new_hits,
+                    "last_hit_at": art.get("published_at") or utcnow_iso(),
+                    "last_hit_title": clean_text(art.get("title") or "", 160),
+                    "last_hit_url": art.get("url"),
+                    "updated_at": utcnow_iso(),
+                }).eq("id", ent["id"]).execute()
+                ent["hit_count"] = new_hits
+                matched_updates += 1
+
+    return len(existing_map) + matched_updates
+
+
 def _post_with_retry(url: str, **kw) -> requests.Response:
     for attempt in range(2):
         r = requests.post(url, timeout=60, **kw)
@@ -466,9 +609,6 @@ def classify_batch(batch: list[dict]) -> tuple[dict[str, dict], str]:
     raise RuntimeError(f"Todos los proveedores de IA fallaron: {last_err}")
 
 
-# --------------------------------------------------------------------------
-# PIPELINE
-# --------------------------------------------------------------------------
 def build_row(article: dict, ai: dict, provider: str) -> dict:
     final_title = ai["title_es"] or article["title"]
     return {
@@ -528,53 +668,71 @@ def run_pipeline(sb, run: dict) -> None:
     if len(new) > MAX_NEW_PER_RUN:
         log.info("Limito a %d de %d nuevos (el resto entra en la siguiente ejecución)", MAX_NEW_PER_RUN, len(new))
         new = new[:MAX_NEW_PER_RUN]
-    if not new:
-        log.info("Nada nuevo")
-        return
 
     rows: list[dict] = []
-    failed_batches = 0
-    for i in range(0, len(new), AI_BATCH_SIZE):
-        batch = new[i : i + AI_BATCH_SIZE]
-        try:
-            results, provider = classify_batch(batch)
-        except Exception as exc:
-            failed_batches += 1
-            log.error("Lote sin clasificar, se reintentará en la próxima ejecución: %s", exc)
-            continue
-        for art in batch:
-            ai = results.get(art["url_hash"])
-            if ai:
-                rows.append(build_row(art, ai, provider))
-        time.sleep(2)
+    if new:
+        failed_batches = 0
+        for i in range(0, len(new), AI_BATCH_SIZE):
+            batch = new[i : i + AI_BATCH_SIZE]
+            try:
+                results, provider = classify_batch(batch)
+            except Exception as exc:
+                failed_batches += 1
+                log.error("Lote sin clasificar, se reintentará en la próxima ejecución: %s", exc)
+                continue
+            for art in batch:
+                ai = results.get(art["url_hash"])
+                if ai:
+                    rows.append(build_row(art, ai, provider))
+            time.sleep(2)
 
-    relevant = sum(r["is_relevant"] for r in rows)
-    log.info("Clasificados %d (%d relevantes)", len(rows), relevant)
-    run["classified"] = len(rows)
-    ai_counts: dict[str, int] = {}
-    for r in rows:
-        prov = r["ai_meta"]["provider"]
-        ai_counts[prov] = ai_counts.get(prov, 0) + 1
-    run["ai"] = ai_counts
-
-    if DRY_RUN:
+        relevant = sum(r["is_relevant"] for r in rows)
+        log.info("Clasificados %d (%d relevantes)", len(rows), relevant)
+        run["classified"] = len(rows)
+        ai_counts: dict[str, int] = {}
         for r in rows:
-            print(json.dumps(r, ensure_ascii=False, indent=2))
-    elif rows:
-        insert_rows(sb, rows)
-        run["inserted"] = len(rows)
-        log.info("Insertados %d en news_wire", len(rows))
-        try:
-            geo_n = sync_geo_events(sb, rows)
-            if geo_n:
-                log.info("Registrados %d eventos en geo_events", geo_n)
-        except Exception as exc:
-            log.warning("No se pudo sincronizar geo_events: %s", exc)
+            prov = r["ai_meta"]["provider"]
+            ai_counts[prov] = ai_counts.get(prov, 0) + 1
+        run["ai"] = ai_counts
 
-    if failed_batches:
-        run["status"] = "partial"
-    if failed_batches and not rows:
-        run["status"], run["error"] = "error", "La IA no pudo clasificar ningún lote"
+        if DRY_RUN:
+            for r in rows:
+                print(json.dumps(r, ensure_ascii=False, indent=2))
+        elif rows:
+            insert_rows(sb, rows)
+            run["inserted"] = len(rows)
+            log.info("Insertados %d en news_wire", len(rows))
+            try:
+                geo_n = sync_geo_events(sb, rows)
+                if geo_n:
+                    log.info("Registrados %d eventos en geo_events", geo_n)
+            except Exception as exc:
+                log.warning("No se pudo sincronizar geo_events: %s", exc)
+
+        if failed_batches:
+            run["status"] = "partial"
+        if failed_batches and not rows:
+            run["status"], run["error"] = "error", "La IA no pudo clasificar ningún lote"
+    else:
+        log.info("Nada nuevo en news_wire")
+
+    try:
+        mkt_n = sync_market_indicators(sb, rows)
+        if mkt_n:
+            log.info("Sincronizados %d registros en market_indicators", mkt_n)
+    except Exception as exc:
+        log.warning("No se pudo sincronizar market_indicators: %s", exc)
+
+    try:
+        recent_for_match = rows
+        if not recent_for_match and not DRY_RUN and sb is not None:
+            recent_res = sb.table("news_wire").select("title, summary, published_at, url").order("published_at", desc=True).limit(60).execute()
+            recent_for_match = recent_res.data or []
+        ent_n = sync_tracked_entities(sb, recent_for_match)
+        if ent_n:
+            log.info("Sincronizadas/cruzadas %d entradas en tracked_entities", ent_n)
+    except Exception as exc:
+        log.warning("No se pudo sincronizar tracked_entities: %s", exc)
 
 
 def main() -> None:
