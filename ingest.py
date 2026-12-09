@@ -32,6 +32,7 @@ except ImportError:
     pass
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("ingest")
 
 # --------------------------------------------------------------------------
@@ -196,32 +197,29 @@ def fetch_gdelt(name: str, query: str) -> list[dict]:
     return out
 
 
-def collect_articles() -> list[dict]:
+def collect_articles() -> tuple[list[dict], dict]:
+    """Devuelve (articulos, estado_por_fuente). Una fuente caída no tumba el resto."""
     articles: list[dict] = []
-    errors = 0
-    for feed in FEEDS:
+    sources: dict[str, dict] = {}
+
+    def record(name: str, fn, *args) -> None:
         try:
-            got = fetch_rss(feed)
-            log.info("RSS %-12s %3d items", feed["name"], len(got))
-            articles += got
-        except Exception as exc:  # una fuente caída no debe tumbar el resto
-            errors += 1
-            log.warning("RSS %s falló: %s", feed["name"], exc)
+            got = fn(*args)
+            log.info("%-18s %3d items", name, len(got))
+            articles.extend(got)
+            sources[name] = {"ok": True, "items": len(got)}
+        except Exception as exc:
+            log.warning("%s falló: %s", name, exc)
+            sources[name] = {"ok": False, "items": 0, "error": str(exc)[:200]}
+
+    for feed in FEEDS:
+        record(feed["name"], fetch_rss, feed)
     gdelt_queries = [] if os.getenv("ENABLE_GDELT", "1") == "0" else GDELT_QUERIES
     for i, (name, query) in enumerate(gdelt_queries):
         if i:
             time.sleep(8)  # respeta el límite de GDELT
-        try:
-            got = fetch_gdelt(name, query)
-            log.info("GDELT %-14s %3d items", name, len(got))
-            articles += got
-        except Exception as exc:
-            errors += 1
-            log.warning("GDELT %s falló: %s", name, exc)
-    if not articles and errors:
-        log.error("Ninguna fuente respondió")
-        sys.exit(1)
-    return articles
+        record(name, fetch_gdelt, name, query)
+    return articles, sources
 
 
 # --------------------------------------------------------------------------
@@ -384,15 +382,34 @@ def build_row(article: dict, ai: dict, provider: str) -> dict:
     }
 
 
-def main() -> None:
-    sb = None if DRY_RUN else get_supabase()
+def log_run(sb, run: dict) -> None:
+    """Latido: guarda una fila por ejecución en ingest_runs. Nunca rompe la ejecución."""
+    if DRY_RUN or sb is None:
+        return
+    try:
+        sb.table("ingest_runs").insert(run).execute()
+    except Exception as exc:
+        log.warning("No pude registrar la ejecución en ingest_runs: %s", exc)
 
-    articles = collect_articles()
+
+def run_pipeline(sb, run: dict) -> None:
+    articles, sources = collect_articles()
+    run["sources"] = sources
+    failed_sources = [n for n, st in sources.items() if not st["ok"]]
+    if sources and len(failed_sources) == len(sources):
+        run["status"], run["error"] = "error", "Ninguna fuente respondió"
+        log.error(run["error"])
+        return
+    if failed_sources:
+        run["status"] = "partial"
+
     unique = list({a["url_hash"]: a for a in articles}.values())  # dedupe dentro de la ejecución
+    run["seen"] = len(unique)
     log.info("Recolectados %d, únicos %d", len(articles), len(unique))
 
     new = unique if DRY_RUN else filter_existing(sb, unique)
     new.sort(key=lambda a: a["published_at"], reverse=True)
+    run["new_found"] = len(new)
     if len(new) > MAX_NEW_PER_RUN:
         log.info("Limito a %d de %d nuevos (el resto entra en la siguiente ejecución)", MAX_NEW_PER_RUN, len(new))
         new = new[:MAX_NEW_PER_RUN]
@@ -418,15 +435,48 @@ def main() -> None:
 
     relevant = sum(r["is_relevant"] for r in rows)
     log.info("Clasificados %d (%d relevantes)", len(rows), relevant)
+    run["classified"] = len(rows)
+    ai_counts: dict[str, int] = {}
+    for r in rows:
+        prov = r["ai_meta"]["provider"]
+        ai_counts[prov] = ai_counts.get(prov, 0) + 1
+    run["ai"] = ai_counts
 
     if DRY_RUN:
         for r in rows:
             print(json.dumps(r, ensure_ascii=False, indent=2))
     elif rows:
         insert_rows(sb, rows)
+        run["inserted"] = len(rows)
         log.info("Insertados %d en news_wire", len(rows))
 
+    if failed_batches:
+        run["status"] = "partial"
     if failed_batches and not rows:
+        run["status"], run["error"] = "error", "La IA no pudo clasificar ningún lote"
+
+
+def main() -> None:
+    sb = None if DRY_RUN else get_supabase()
+    run = {
+        "started_at": utcnow_iso(),
+        "status": "ok",
+        "seen": 0,
+        "new_found": 0,
+        "classified": 0,
+        "inserted": 0,
+        "sources": {},
+        "ai": {},
+        "error": None,
+    }
+    try:
+        run_pipeline(sb, run)
+    except Exception as exc:
+        log.exception("Fallo inesperado")
+        run["status"], run["error"] = "error", str(exc)[:500]
+    run["finished_at"] = utcnow_iso()
+    log_run(sb, run)
+    if run["status"] == "error":
         sys.exit(1)  # que GitHub Actions marque el run en rojo
 
 
