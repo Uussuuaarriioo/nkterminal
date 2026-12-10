@@ -555,6 +555,15 @@
       return `${Math.floor(hrs / 24)}d`;
     }
 
+    function hashCode(str) {
+      let h = 0;
+      for (let i = 0; i < str.length; i++) {
+        h = ((h << 5) - h) + str.charCodeAt(i);
+        h |= 0;
+      }
+      return h;
+    }
+
     function escapeHtml(str) {
       return String(str || '')
         .replace(/&/g, '&amp;')
@@ -625,7 +634,6 @@
     }
 
     function computeRegularizedSentimentIndex() {
-      // Calcula el índice de sentimiento únicamente sobre SUCESOS únicos (no sobre noticiarios repetidos ni propaganda RPDC)
       const baseList = state.events.length
         ? state.events
         : state.externalWire.filter(n => n.is_relevant !== false);
@@ -639,8 +647,80 @@
       return sum / baseList.length;
     }
 
-    function renderEventsTab(container, bilFilter, catFilter, q) {
-      let list = [...state.events];
+    function buildConsolidatedEventsAndLinks() {
+      const mergedMap = new Map();
+      const codeById = new Map();
+
+      for (const ev of state.events) {
+        const idNum = Number(ev.id) || (Math.abs(hashCode(String(ev.event_code || ev.title || Math.random()))) % 900000 + 100000);
+        const evCode = ev.event_code || ('EVT-' + String(idNum).slice(-4).padStart(4, '0'));
+        mergedMap.set(String(idNum), {
+          ...ev,
+          id: idNum,
+          event_code: evCode,
+          source_count: 0,
+          _sumSent: 0
+        });
+        codeById.set(idNum, evCode);
+      }
+
+      for (const n of state.externalWire) {
+        if (n.is_relevant === false) continue;
+        let targetKey = null;
+        if (n.event_id && mergedMap.has(String(Number(n.event_id)))) {
+          targetKey = String(Number(n.event_id));
+        } else {
+          const normKey = (n.ai_meta?.event_key || (n.title || '').toLowerCase().replace(/[^a-z0-9áéíóúüñ]+/g, ' ').trim().split(' ').slice(0, 5).join('-')) || ('wire-' + n.id);
+          targetKey = 'SYN-' + normKey;
+          if (!mergedMap.has(targetKey)) {
+            const synthId = Number(n.id) || (Math.abs(hashCode(targetKey)) % 900000 + 100000);
+            const synthCode = 'EVT-' + String(synthId).slice(-4).padStart(4, '0');
+            n.event_id = synthId;
+            mergedMap.set(targetKey, {
+              id: synthId,
+              event_code: synthCode,
+              title: n.ai_meta?.event_title_es || n.title,
+              summary: n.summary,
+              category: n.category,
+              bilateral_tag: n.bilateral_tag,
+              sentiment_score: n.sentiment_score,
+              alert_level: n.alert_level,
+              place: n.ai_meta?.place,
+              first_seen_at: n.published_at,
+              last_updated_at: n.published_at,
+              source_count: 0,
+              _sumSent: 0
+            });
+            codeById.set(synthId, synthCode);
+          } else {
+            const existing = mergedMap.get(targetKey);
+            n.event_id = existing.id;
+            codeById.set(existing.id, existing.event_code);
+          }
+        }
+
+        const g = mergedMap.get(targetKey);
+        g.source_count += 1;
+        g._sumSent += Number(n.sentiment_score || 0);
+        g.sentiment_score = Number((g._sumSent / g.source_count).toFixed(2));
+        g.alert_level = Math.max(Number(g.alert_level || 0), Number(n.alert_level || 0));
+        if (new Date(n.published_at) > new Date(g.last_updated_at)) {
+          g.last_updated_at = n.published_at;
+        }
+      }
+
+      for (const g of mergedMap.values()) {
+        if (g.source_count === 0) {
+          g.source_count = 1;
+        }
+      }
+
+      const list = Array.from(mergedMap.values()).sort((a, b) => new Date(b.last_updated_at) - new Date(a.last_updated_at));
+      return { list, codeById };
+    }
+
+    function renderEventsTab(container, eventsList, bilFilter, catFilter, q) {
+      let list = [...eventsList];
       if (state.selectedEventId) {
         list = list.filter(ev => Number(ev.id) === Number(state.selectedEventId));
       }
@@ -678,20 +758,20 @@
         const locTime = fmtTimeInTz(ev.last_updated_at || ev.first_seen_at, target.tz);
 
         const lvlBadge = alert >= 3
-          ? '<span class="mono bg-[#d7263d] text-white px-1 font-bold text-[10px]">L3!</span>'
+          ? '<span class="mono bg-[#241014] text-[#e07a86] border border-[#5c262d] px-1 font-semibold text-[10px]">L3</span>'
           : alert === 2
-          ? '<span class="mono bg-[#3b2600] text-[#fb8b1e] border border-[#805500] px-1 font-bold text-[10px]">L2</span>'
+          ? '<span class="mono bg-[#291e09] text-[#d99b43] border border-[#594318] px-1 font-semibold text-[10px]">L2</span>'
           : alert === 1
-          ? '<span class="mono bg-[#182230] text-[#009ddc] border border-[#263b52] px-1 font-bold text-[10px]">L1</span>'
+          ? '<span class="mono bg-[#141c26] text-[#6ba4c9] border border-[#243447] px-1 font-semibold text-[10px]">L1</span>'
           : '<span class="mono text-[#5c5c66] text-[10px]">L0</span>';
 
-        const sentColor = sent <= -0.25 ? 'text-[#ff5c70]' : sent >= 0.25 ? 'text-[#4af6c3]' : 'text-[#9e9ea8]';
+        const sentColor = sent <= -0.25 ? 'text-[#e07a86]' : sent >= 0.25 ? 'text-[#4af6c3]' : 'text-[#9e9ea8]';
         const secCode = catShort[ev.category] || (ev.category || 'OTH').slice(0, 3);
 
         return `
           <article class="grid grid-cols-12 px-2 py-1.5 ${rowBg} hover:bg-[#1b1d24] transition-colors gap-1.5">
             <div class="col-span-2 mono text-[10px] flex flex-col gap-0.5">
-              <span class="text-[#ffd600] font-bold truncate" title="ID único de suceso">${escapeHtml(ev.event_code || ('EVT-' + ev.id))}</span>
+              <span class="text-[#ffd600] font-bold truncate" title="ID único de suceso">${escapeHtml(ev.event_code)}</span>
               <div class="flex items-center gap-1">
                 <span class="text-[#f0f0f2] font-bold">${espTime}</span>
                 <span class="text-[#5c5c66] text-[9px]">ESP</span>
@@ -727,7 +807,7 @@
       }).join('');
     }
 
-    function renderWireTab(container, sourceList, bilFilter, catFilter, q, isDprkOfficial) {
+    function renderWireTab(container, sourceList, codeById, bilFilter, catFilter, q, isDprkOfficial) {
       let list = sourceList.filter(n => n.is_relevant !== false);
       if (state.selectedEventId && !isDprkOfficial) {
         list = list.filter(n => Number(n.event_id) === Number(state.selectedEventId));
@@ -750,25 +830,22 @@
         return;
       }
 
-      const evCodeById = new Map();
-      for (const ev of state.events) {
-        evCodeById.set(Number(ev.id), ev.event_code || ('EVT-' + ev.id));
-      }
-
       container.innerHTML = list.map((n, idx) => {
         const rowBg = idx % 2 === 1 ? 'bg-[#0f0f12]' : 'bg-[#0a0a0c]';
         const espTime = fmtTimeInTz(n.published_at, 'Europe/Madrid');
         const target = resolveTargetTimezone(n.ai_meta?.place, n.bilateral_tag);
         const locTime = fmtTimeInTz(n.published_at, target.tz);
-        const evCode = n.event_id ? (evCodeById.get(Number(n.event_id)) || `EVT-${n.event_id}`) : null;
+
+        const evIdNum = Number(n.event_id) || (Number(n.id) || (Math.abs(hashCode(String(n.url || n.title || idx))) % 900000 + 100000));
+        const evCode = codeById.get(evIdNum) || `EVT-${String(evIdNum).slice(-4).padStart(4, '0')}`;
 
         const wAlert = Number(n.alert_level || 0);
         const wLvlBadge = wAlert >= 3
-          ? '<span class="mono bg-[#d7263d] text-white px-1 font-bold text-[10px]">L3!</span>'
+          ? '<span class="mono bg-[#241014] text-[#e07a86] border border-[#5c262d] px-1 font-semibold text-[10px]">L3</span>'
           : wAlert === 2
-          ? '<span class="mono bg-[#3b2600] text-[#fb8b1e] border border-[#805500] px-1 font-bold text-[10px]">L2</span>'
+          ? '<span class="mono bg-[#291e09] text-[#d99b43] border border-[#594318] px-1 font-semibold text-[10px]">L2</span>'
           : wAlert === 1
-          ? '<span class="mono bg-[#182230] text-[#009ddc] border border-[#263b52] px-1 font-bold text-[10px]">L1</span>'
+          ? '<span class="mono bg-[#141c26] text-[#6ba4c9] border border-[#243447] px-1 font-semibold text-[10px]">L1</span>'
           : '<span class="mono text-[#5c5c66] text-[10px]">L0</span>';
 
         return `
@@ -787,11 +864,11 @@
             </div>
 
             <div class="col-span-2 mono text-[10px] flex flex-col gap-0.5">
-              <span class="${isDprkOfficial ? 'text-[#ff5c70]' : 'text-[#fb8b1e]'} font-bold">${isDprkOfficial ? 'STATE_PR' : escapeHtml((n.category || 'OTH').slice(0, 4))}</span>
+              <span class="${isDprkOfficial ? 'text-[#e07a86]' : 'text-[#fb8b1e]'} font-bold">${isDprkOfficial ? 'STATE_PR' : escapeHtml((n.category || 'OTH').slice(0, 4))}</span>
               ${n.bilateral_tag && n.bilateral_tag !== 'NONE'
                 ? `<span class="text-[#009ddc] font-bold">[${escapeHtml(n.bilateral_tag)}]</span>`
                 : '<span class="text-[#3e3e47]">[--]</span>'}
-              ${evCode ? `<button onclick="jumpToEvent(${Number(n.event_id)})" class="text-left text-[#ffd600] hover:underline truncate" title="Ir al suceso vinculado">${escapeHtml(evCode)}</button>` : ''}
+              ${!isDprkOfficial ? `<button onclick="jumpToEvent(${evIdNum})" class="text-left text-[#ffd600] hover:underline truncate" title="Ir al suceso vinculado">${escapeHtml(evCode)}</button>` : ''}
             </div>
 
             <div class="col-span-8 min-w-0">
@@ -801,7 +878,7 @@
               </a>
               ${n.summary ? `<p class="text-[#9e9ea8] text-[11px] mt-0.5 leading-snug line-clamp-2">${escapeHtml(n.summary)}</p>` : ''}
               <div class="mt-0.5 flex items-center justify-between mono text-[10px] text-[#5c5c66]">
-                <span>MEDIO: <span class="${isDprkOfficial ? 'text-[#ff5c70]' : 'text-[#4af6c3]'}">${escapeHtml(n.source)}</span></span>
+                <span>MEDIO: <span class="${isDprkOfficial ? 'text-[#e07a86]' : 'text-[#4af6c3]'}">${escapeHtml(n.source)}</span></span>
                 <a href="${escapeHtml(n.url)}" target="_blank" rel="noopener" class="text-[#009ddc] hover:text-[#ffd600]">[ENLACE ORIGINAL]</a>
               </div>
             </div>
@@ -816,60 +893,23 @@
       const catFilter = document.getElementById('categorySelect').value;
       const q = (state.textQuery || '').trim().toLowerCase();
 
+      const { list: consolidatedEvents, codeById } = buildConsolidatedEventsAndLinks();
+
       const idxScore = computeRegularizedSentimentIndex();
       const sentEl = document.getElementById('statAvgSent');
       if (idxScore !== null) {
         sentEl.textContent = (idxScore >= 0 ? '+' : '') + idxScore.toFixed(2);
-        sentEl.className = idxScore < -0.2 ? 'text-[#ff5c70]' : idxScore > 0.2 ? 'text-[#4af6c3]' : 'text-[#fb8b1e]';
+        sentEl.className = idxScore < -0.2 ? 'text-[#e07a86]' : idxScore > 0.2 ? 'text-[#4af6c3]' : 'text-[#fb8b1e]';
       } else {
         sentEl.textContent = '--';
       }
 
       if (state.activeTab === 'EVENTS') {
-        if (state.events.length) {
-          renderEventsTab(container, bilFilter, catFilter, q);
-        } else {
-          // Agrupa cables externos en sucesos únicos en cliente hasta que `events` tenga filas
-          const groups = new Map();
-          for (const n of state.externalWire) {
-            if (n.is_relevant === false) continue;
-            const normKey = (n.ai_meta?.event_key || (n.title || '').toLowerCase().replace(/[^a-z0-9áéíóúüñ]+/g, ' ').trim().split(' ').slice(0, 5).join('-')) || ('wire-' + n.id);
-            if (!groups.has(normKey)) {
-              groups.set(normKey, {
-                id: n.id,
-                event_code: 'EVT-' + String(normKey).slice(0, 12).toUpperCase(),
-                title: n.ai_meta?.event_title_es || n.title,
-                summary: n.summary,
-                category: n.category,
-                bilateral_tag: n.bilateral_tag,
-                sentiment_score: n.sentiment_score,
-                alert_level: n.alert_level,
-                place: n.ai_meta?.place,
-                first_seen_at: n.published_at,
-                last_updated_at: n.published_at,
-                source_count: 1,
-                _sumSent: Number(n.sentiment_score || 0)
-              });
-            } else {
-              const g = groups.get(normKey);
-              g.source_count += 1;
-              g._sumSent += Number(n.sentiment_score || 0);
-              g.sentiment_score = Number((g._sumSent / g.source_count).toFixed(2));
-              g.alert_level = Math.max(Number(g.alert_level || 0), Number(n.alert_level || 0));
-              if (new Date(n.published_at) > new Date(g.last_updated_at)) {
-                g.last_updated_at = n.published_at;
-              }
-            }
-          }
-          const prevEvents = state.events;
-          state.events = Array.from(groups.values());
-          renderEventsTab(container, bilFilter, catFilter, q);
-          state.events = prevEvents;
-        }
+        renderEventsTab(container, consolidatedEvents, bilFilter, catFilter, q);
       } else if (state.activeTab === 'WIRE') {
-        renderWireTab(container, state.externalWire, bilFilter, catFilter, q, false);
+        renderWireTab(container, state.externalWire, codeById, bilFilter, catFilter, q, false);
       } else {
-        renderWireTab(container, state.dprkStateWire, bilFilter, catFilter, q, true);
+        renderWireTab(container, state.dprkStateWire, codeById, bilFilter, catFilter, q, true);
       }
     }
 
@@ -890,7 +930,7 @@
         const lon = Number(ev.lon);
         if (Number.isNaN(lat) || Number.isNaN(lon)) return;
         const lvl = Number(ev.alert_level || 0);
-        const color = lvl >= 3 ? '#d7263d' : lvl === 2 ? '#fb8b1e' : '#4af6c3';
+        const color = lvl >= 3 ? '#c95b68' : lvl === 2 ? '#fb8b1e' : '#4af6c3';
         const marker = L.circleMarker([lat, lon], {
           radius: lvl >= 2 ? 6 : 4.5,
           color,
@@ -1002,8 +1042,8 @@
             : '';
           const typeShort = (ent.entity_type || 'ENT').slice(0, 3);
           return `
-            <tr class="${hits > 0 ? 'bg-[#240b0e]' : ''}">
-              <td class="mono text-[10px] font-bold text-[#ff5c70]">${escapeHtml(typeShort)}</td>
+            <tr class="${hits > 0 ? 'bg-[#1a0d10]' : ''}">
+              <td class="mono text-[10px] font-bold text-[#e07a86]">${escapeHtml(typeShort)}</td>
               <td>
                 <div class="flex items-center justify-between gap-1">
                   <button onclick="filterWireByEntity('${safeNameJs}')" title="Filtrar noticiarios de este objetivo"
@@ -1014,7 +1054,7 @@
                 </div>
                 ${ent.last_hit_title ? `<div class="text-[10px] text-[#fb8b1e] truncate max-w-[180px]">↳ ${escapeHtml(ent.last_hit_title)}</div>` : ''}
               </td>
-              <td class="mono text-right text-[10px] font-bold ${hits > 0 ? 'text-[#ff5c70]' : 'text-[#5c5c66]'}">
+              <td class="mono text-right text-[10px] font-bold ${hits > 0 ? 'text-[#e07a86]' : 'text-[#5c5c66]'}">
                 ${hits > 0 ? hits : '0'}
               </td>
             </tr>
@@ -1048,7 +1088,7 @@
       `;
 
       document.getElementById('runsTableBody').innerHTML = state.runs.map(r => {
-        const stColor = r.status === 'ok' ? 'text-[#4af6c3]' : r.status === 'partial' ? 'text-[#fb8b1e]' : 'text-[#ff5c70]';
+        const stColor = r.status === 'ok' ? 'text-[#4af6c3]' : r.status === 'partial' ? 'text-[#fb8b1e]' : 'text-[#e07a86]';
         const aiStr = r.ai ? Object.entries(r.ai).map(([k, v]) => `${k}:${v}`).join(' ') || '-' : '-';
         const srcCount = r.sources ? Object.keys(r.sources).length : 0;
         return `
