@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-RPDC Terminal - Motor de ingesta v0.6
+RPDC Terminal - Motor de ingesta v0.8
 RSS + GDELT -> IA (Gemini / Groq) -> Consolidación de Sucesos (`events`)
 -> Supabase `news_wire` (con `event_id`) + `geo_events`
 + Sincronización de `market_indicators` (Frankfurter FX + menciones KPW/won en noticias)
@@ -63,15 +63,18 @@ FEEDS = [
 ]
 
 GDELT_QUERIES = [
-    ("GDELT NK-China", '("North Korea" OR DPRK OR Pyongyang) (China OR Beijing OR Chinese)'),
-    ("GDELT NK-Mil", '("North Korea" OR DPRK OR Pyongyang) (missile OR launch OR nuclear OR navy OR warship OR military)'),
-    ("GDELT NK-Broad", '("North Korea" OR DPRK OR Pyongyang) (economy OR sanctions OR trade OR cyber OR smartphone OR Kim)'),
+    ("GDELT NK-General", '("North Korea" OR DPRK OR Pyongyang) (missile OR nuclear OR navy OR warship OR sanctions OR China OR Russia OR Kim)'),
 ]
 GDELT_TIMESPAN = os.getenv("GDELT_TIMESPAN", "3h")
 GDELT_GAP_SECONDS = int(os.getenv("GDELT_GAP_SECONDS", "20"))
 
 KEYWORDS = re.compile(
     r"north korea|dprk|pyongyang|kim jong|korean peninsula|kcna|북한|조선",
+    re.IGNORECASE,
+)
+
+DPRK_OFFICIAL_RE = re.compile(
+    r"\b(?:kcna|rodong sinmun|korean central news agency|minju choson|choson sinbo|dprk state media|north korean state media)\b",
     re.IGNORECASE,
 )
 
@@ -214,7 +217,12 @@ def dedupe_in_memory(articles: list[dict]) -> list[dict]:
 
 
 def fetch_rss(feed: dict) -> list[dict]:
-    r = requests.get(feed["url"], headers=BROWSER_UA, timeout=HTTP_TIMEOUT)
+    headers = {
+        **BROWSER_UA,
+        "Accept-Language": "en-US,en;q=0.9,es;q=0.8",
+        "Cache-Control": "no-cache",
+    }
+    r = requests.get(feed["url"], headers=headers, timeout=HTTP_TIMEOUT)
     r.raise_for_status()
     parsed = feedparser.parse(r.content)
     channel = feed.get("channel", "EXTERNAL")
@@ -282,9 +290,9 @@ def collect_articles() -> tuple[list[dict], dict]:
             sources[name] = {"ok": True, "items": len(got), "optional": optional}
         except Exception as exc:
             err_msg = str(exc)[:200]
-            if optional and "GDELT_RATE_LIMITED_429" in err_msg:
-                log.info("%s omitido por límite 429 de GDELT (fuente secundaria)", name)
-                sources[name] = {"ok": True, "items": 0, "optional": True, "rate_limited": True}
+            if optional and any(code in err_msg for code in ("GDELT_RATE_LIMITED_429", "403 Client Error", "503 Server Error", "SSLError")):
+                log.info("%s omitido por bloqueo/TLS remoto (%s)", name, err_msg.split(":")[0])
+                sources[name] = {"ok": True, "items": 0, "optional": True, "skipped": err_msg[:80]}
             else:
                 log.warning("%s falló: %s", name, exc)
                 sources[name] = {"ok": False, "items": 0, "optional": optional, "error": err_msg}
@@ -733,7 +741,15 @@ def build_row(article: dict, ai: dict, provider: str, event_id: int | None = Non
         "alert_level": ai["alert_level"],
         "is_relevant": ai["relevant"],
         "event_id": event_id,
-        "feed_channel": article.get("channel") or ("DPRK_STATE" if any(k in article["source"].lower() for k in ("kcna", "rodong")) else "EXTERNAL"),
+        "feed_channel": (
+            "DPRK_STATE"
+            if (
+                article.get("channel") == "DPRK_STATE"
+                or any(k in article["source"].lower() for k in ("kcna", "rodong"))
+                or bool(DPRK_OFFICIAL_RE.search(f"{article['title']} {article.get('snippet', '')} {final_title}"))
+            )
+            else "EXTERNAL"
+        ),
         "ai_meta": {
             "provider": provider,
             "title_original": article["title"],
@@ -958,6 +974,29 @@ def run_pipeline(sb, run: dict) -> None:
             log.info("Sincronizados %d registros en market_indicators", mkt_n)
     except Exception as exc:
         log.warning("No se pudo sincronizar market_indicators: %s", exc)
+
+    if not DRY_RUN and sb is not None:
+        try:
+            recent_ext = (
+                sb.table("news_wire")
+                .select("id, title, summary, ai_meta")
+                .eq("feed_channel", "EXTERNAL")
+                .order("published_at", desc=True)
+                .limit(200)
+                .execute()
+            )
+            promote_ids = []
+            for item in recent_ext.data or []:
+                meta = item.get("ai_meta") or {}
+                blob = f"{item.get('title', '')} {item.get('summary', '')} {meta.get('title_original', '')}"
+                if DPRK_OFFICIAL_RE.search(blob):
+                    promote_ids.append(item["id"])
+            for i in range(0, len(promote_ids), 50):
+                sb.table("news_wire").update({"feed_channel": "DPRK_STATE"}).in_("id", promote_ids[i : i + 50]).execute()
+            if promote_ids:
+                log.info("Enrutados %d despachos KCNA/Rodong existentes a DPRK_STATE", len(promote_ids))
+        except Exception as exc:
+            log.warning("No se pudo reclasificar despachos oficiales existentes: %s", exc)
 
     try:
         recent_for_match = rows
