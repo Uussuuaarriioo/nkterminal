@@ -1,8 +1,7 @@
 name: ingest
+
 on:
-  schedule:
-    - cron: "*/30 * * * *"   # GitHub puede retrasarlo varios minutos; es normal
-  workflow_dispatch: {}       # botón "Run workflow" para probar a mano
+  workflow_dispatch: {}
 
 concurrency:
   group: ingest
