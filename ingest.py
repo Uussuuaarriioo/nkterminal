@@ -408,7 +408,8 @@ def sync_market_indicators(sb, rows: list[dict]) -> int:
 
 
 OPENSANCTIONS_URLS = [
-    "https://data.opensanctions.org/datasets/latest/kp_rusi_reports/targets.simple.csv",
+    "https://data.opensanctions.org/datasets/latest/un_sc_sanctions/targets.simple.csv",
+    "https://data.opensanctions.org/datasets/latest/us_ofac_sdn/targets.simple.csv",
     "https://data.opensanctions.org/datasets/latest/sanctions/targets.simple.csv",
 ]
 
@@ -419,15 +420,17 @@ def _load_opensanctions_kp(limit_rows: int = 300) -> list[dict]:
             r = requests.get(url, headers=BROWSER_UA, timeout=HTTP_TIMEOUT)
             if not r.ok:
                 continue
+            r.encoding = "utf-8"
             reader = csv.DictReader(io.StringIO(r.text))
             entities: list[dict] = []
             for row in reader:
-                countries = (row.get("countries") or "").lower()
+                countries = {c.strip().lower() for c in (row.get("countries") or "").split(";") if c.strip()}
+                datasets = (row.get("datasets") or "").lower()
                 name = clean_text(row.get("name") or "", 140)
                 ent_id = (row.get("id") or "").strip()
                 if not name or not ent_id:
                     continue
-                if "sanctions" in url or "kp" in countries.split(";"):
+                if "kp" in countries or "dprk" in datasets or "north_korea" in datasets:
                     schema = (row.get("schema") or "Entity").upper()
                     etype = "ORG" if "COMPANY" in schema or "ORG" in schema else ("PER" if "PERSON" in schema else ("VESSEL" if "VESSEL" in schema else "ENTITY"))
                     entities.append({
