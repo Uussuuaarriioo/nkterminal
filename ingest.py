@@ -37,14 +37,35 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("ingest")
 
 FEEDS = [
-    {"name": "Yonhap NK", "url": "https://en.yna.co.kr/RSS/nk.xml", "filter": False},
-    {"name": "Yonhap", "url": "https://en.yna.co.kr/RSS/news.xml", "filter": True},
-    {"name": "Daily NK", "url": "https://www.dailynk.com/english/feed/", "filter": False},
+    # Fuentes externas especializadas y prensa general internacional (Google News RSS + agencias)
+    {"name": "Yonhap NK", "url": "https://en.yna.co.kr/RSS/nk.xml", "filter": False, "channel": "EXTERNAL"},
+    {"name": "Yonhap", "url": "https://en.yna.co.kr/RSS/news.xml", "filter": True, "channel": "EXTERNAL"},
+    {"name": "Daily NK", "url": "https://www.dailynk.com/english/feed/", "filter": False, "channel": "EXTERNAL"},
+    {"name": "NK News", "url": "https://www.nknews.org/feed/", "filter": False, "channel": "EXTERNAL"},
+    {"name": "38 North", "url": "https://www.38north.org/feed/", "filter": False, "channel": "EXTERNAL"},
+    {"name": "VOA Korean", "url": "https://www.voakorea.com/api/", "filter": False, "channel": "EXTERNAL"},
+    {
+        "name": "GNews EN",
+        "url": "https://news.google.com/rss/search?q=(%22North+Korea%22+OR+DPRK+OR+Pyongyang)+when:1d&hl=en-US&gl=US&ceid=US:en",
+        "filter": False,
+        "channel": "EXTERNAL",
+    },
+    {
+        "name": "GNews ES",
+        "url": "https://news.google.com/rss/search?q=(%22Corea+del+Norte%22+OR+RPDC+OR+Pionyang)+when:1d&hl=es&gl=ES&ceid=ES:es",
+        "filter": False,
+        "channel": "EXTERNAL",
+    },
+    # Fuentes nacionales / estatales RPDC (KCNA / Rodong Sinmun / agregadores oficiales)
+    {"name": "KCNA Watch", "url": "https://kcnawatch.org/feed/", "filter": False, "channel": "DPRK_STATE"},
+    {"name": "KCNA RSS", "url": "https://kcna.kp/en/rss.xml", "filter": False, "channel": "DPRK_STATE"},
+    {"name": "Rodong Sinmun", "url": "https://rodong.rep.kp/en/rss.xml", "filter": False, "channel": "DPRK_STATE"},
 ]
 
 GDELT_QUERIES = [
     ("GDELT NK-China", '("North Korea" OR DPRK OR Pyongyang) (China OR Beijing OR Chinese)'),
-    ("GDELT NK", '("North Korea" OR DPRK OR Pyongyang) (missile OR launch OR sanctions OR Kim)'),
+    ("GDELT NK-Mil", '("North Korea" OR DPRK OR Pyongyang) (missile OR launch OR nuclear OR navy OR warship OR military)'),
+    ("GDELT NK-Broad", '("North Korea" OR DPRK OR Pyongyang) (economy OR sanctions OR trade OR cyber OR smartphone OR Kim)'),
 ]
 GDELT_TIMESPAN = os.getenv("GDELT_TIMESPAN", "3h")
 GDELT_GAP_SECONDS = int(os.getenv("GDELT_GAP_SECONDS", "20"))
@@ -54,7 +75,7 @@ KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 
-MAX_NEW_PER_RUN = int(os.getenv("MAX_NEW_PER_RUN", "40"))
+MAX_NEW_PER_RUN = int(os.getenv("MAX_NEW_PER_RUN", "60"))
 AI_BATCH_SIZE = 8
 AI_ORDER = [p.strip() for p in os.getenv("AI_ORDER", "gemini,groq").split(",") if p.strip()]
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -154,7 +175,15 @@ def utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def make_article(source: str, url: str, title: str, snippet: str, published_iso: str | None, lang: str | None):
+def make_article(
+    source: str,
+    url: str,
+    title: str,
+    snippet: str,
+    published_iso: str | None,
+    lang: str | None,
+    channel: str = "EXTERNAL",
+):
     url = normalize_url(url)
     clean_t = clean_text(title, 300)
     return {
@@ -165,6 +194,7 @@ def make_article(source: str, url: str, title: str, snippet: str, published_iso:
         "snippet": clean_text(snippet),
         "published_at": published_iso or utcnow_iso(),
         "lang": lang,
+        "channel": channel,
     }
 
 
@@ -187,17 +217,23 @@ def fetch_rss(feed: dict) -> list[dict]:
     r = requests.get(feed["url"], headers=BROWSER_UA, timeout=HTTP_TIMEOUT)
     r.raise_for_status()
     parsed = feedparser.parse(r.content)
+    channel = feed.get("channel", "EXTERNAL")
     out = []
     for e in parsed.entries:
         link, title = e.get("link"), e.get("title")
         if not link or not title:
             continue
         snippet = e.get("summary", "") or ""
-        if feed["filter"] and not KEYWORDS.search(f"{title} {snippet}"):
+        if feed.get("filter") and not KEYWORDS.search(f"{title} {snippet}"):
             continue
+        source_name = feed["name"]
+        if source_name.startswith("GNews ") and " - " in title:
+            parts = title.rsplit(" - ", 1)
+            if len(parts[1].strip()) <= 45:
+                title, source_name = parts[0].strip(), f"{source_name} · {parts[1].strip()}"
         ts = e.get("published_parsed") or e.get("updated_parsed")
         pub = datetime(*ts[:6], tzinfo=timezone.utc).isoformat() if ts else None
-        out.append(make_article(feed["name"], link, title, snippet, pub, None))
+        out.append(make_article(source_name, link, title, snippet, pub, None, channel=channel))
     return out
 
 
@@ -254,7 +290,8 @@ def collect_articles() -> tuple[list[dict], dict]:
                 sources[name] = {"ok": False, "items": 0, "optional": optional, "error": err_msg}
 
     for feed in FEEDS:
-        record(feed["name"], fetch_rss, feed, optional=False)
+        is_opt = feed.get("channel") == "DPRK_STATE" or feed["name"] not in {"Yonhap NK", "Yonhap", "Daily NK"}
+        record(feed["name"], fetch_rss, feed, optional=is_opt)
 
     gdelt_queries = [] if os.getenv("ENABLE_GDELT", "1") == "0" else GDELT_QUERIES
     for i, (name, query) in enumerate(gdelt_queries):
@@ -696,7 +733,7 @@ def build_row(article: dict, ai: dict, provider: str, event_id: int | None = Non
         "alert_level": ai["alert_level"],
         "is_relevant": ai["relevant"],
         "event_id": event_id,
-        "feed_channel": "DPRK_STATE" if "kcna" in article["source"].lower() else "EXTERNAL",
+        "feed_channel": article.get("channel") or ("DPRK_STATE" if any(k in article["source"].lower() for k in ("kcna", "rodong")) else "EXTERNAL"),
         "ai_meta": {
             "provider": provider,
             "title_original": article["title"],
