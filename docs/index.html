@@ -681,7 +681,9 @@
           ? '<span class="mono bg-[#d7263d] text-white px-1 font-bold text-[10px]">L3!</span>'
           : alert === 2
           ? '<span class="mono bg-[#3b2600] text-[#fb8b1e] border border-[#805500] px-1 font-bold text-[10px]">L2</span>'
-          : `<span class="mono text-[#5c5c66] text-[10px]">L${alert}</span>`;
+          : alert === 1
+          ? '<span class="mono bg-[#182230] text-[#009ddc] border border-[#263b52] px-1 font-bold text-[10px]">L1</span>'
+          : '<span class="mono text-[#5c5c66] text-[10px]">L0</span>';
 
         const sentColor = sent <= -0.25 ? 'text-[#ff5c70]' : sent >= 0.25 ? 'text-[#4af6c3]' : 'text-[#9e9ea8]';
         const secCode = catShort[ev.category] || (ev.category || 'OTH').slice(0, 3);
@@ -760,12 +762,22 @@
         const locTime = fmtTimeInTz(n.published_at, target.tz);
         const evCode = n.event_id ? (evCodeById.get(Number(n.event_id)) || `EVT-${n.event_id}`) : null;
 
+        const wAlert = Number(n.alert_level || 0);
+        const wLvlBadge = wAlert >= 3
+          ? '<span class="mono bg-[#d7263d] text-white px-1 font-bold text-[10px]">L3!</span>'
+          : wAlert === 2
+          ? '<span class="mono bg-[#3b2600] text-[#fb8b1e] border border-[#805500] px-1 font-bold text-[10px]">L2</span>'
+          : wAlert === 1
+          ? '<span class="mono bg-[#182230] text-[#009ddc] border border-[#263b52] px-1 font-bold text-[10px]">L1</span>'
+          : '<span class="mono text-[#5c5c66] text-[10px]">L0</span>';
+
         return `
           <article class="grid grid-cols-12 px-2 py-1.5 ${rowBg} hover:bg-[#1b1d24] transition-colors gap-1.5">
             <div class="col-span-2 mono text-[10px] flex flex-col gap-0.5">
               <div class="flex items-center gap-1">
                 <span class="text-[#f0f0f2] font-bold">${espTime}</span>
                 <span class="text-[#5c5c66] text-[9px]">ESP</span>
+                ${wLvlBadge}
               </div>
               <div class="flex items-center gap-1">
                 <span class="text-[#009ddc] font-semibold">${locTime}</span>
@@ -817,8 +829,42 @@
         if (state.events.length) {
           renderEventsTab(container, bilFilter, catFilter, q);
         } else {
-          // Respaldo si aún no se ha ejecutado el SQL de tabla `events`
-          renderWireTab(container, state.externalWire, bilFilter, catFilter, q, false);
+          // Agrupa cables externos en sucesos únicos en cliente hasta que `events` tenga filas
+          const groups = new Map();
+          for (const n of state.externalWire) {
+            if (n.is_relevant === false) continue;
+            const normKey = (n.ai_meta?.event_key || (n.title || '').toLowerCase().replace(/[^a-z0-9áéíóúüñ]+/g, ' ').trim().split(' ').slice(0, 5).join('-')) || ('wire-' + n.id);
+            if (!groups.has(normKey)) {
+              groups.set(normKey, {
+                id: n.id,
+                event_code: 'EVT-' + String(normKey).slice(0, 12).toUpperCase(),
+                title: n.ai_meta?.event_title_es || n.title,
+                summary: n.summary,
+                category: n.category,
+                bilateral_tag: n.bilateral_tag,
+                sentiment_score: n.sentiment_score,
+                alert_level: n.alert_level,
+                place: n.ai_meta?.place,
+                first_seen_at: n.published_at,
+                last_updated_at: n.published_at,
+                source_count: 1,
+                _sumSent: Number(n.sentiment_score || 0)
+              });
+            } else {
+              const g = groups.get(normKey);
+              g.source_count += 1;
+              g._sumSent += Number(n.sentiment_score || 0);
+              g.sentiment_score = Number((g._sumSent / g.source_count).toFixed(2));
+              g.alert_level = Math.max(Number(g.alert_level || 0), Number(n.alert_level || 0));
+              if (new Date(n.published_at) > new Date(g.last_updated_at)) {
+                g.last_updated_at = n.published_at;
+              }
+            }
+          }
+          const prevEvents = state.events;
+          state.events = Array.from(groups.values());
+          renderEventsTab(container, bilFilter, catFilter, q);
+          state.events = prevEvents;
         }
       } else if (state.activeTab === 'WIRE') {
         renderWireTab(container, state.externalWire, bilFilter, catFilter, q, false);
