@@ -950,7 +950,7 @@
 
         eBody.innerHTML = filteredEnts.slice(0, 50).map(ent => {
           const hits = Number(ent.hit_count || 0);
-          const safeNameJs = String(ent.name || '').replace(/\/g, '\\').replace(/'/g, "\'");
+          const safeNameJs = String(ent.name || '').split('\\').join('\\\\').split("'").join("\\'");
           const osUrl = ent.entity_key && !ent.entity_key.startsWith('kp-')
             ? `https://www.opensanctions.org/entities/${encodeURIComponent(ent.entity_key)}/`
             : '';
