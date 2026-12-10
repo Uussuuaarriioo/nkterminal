@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-RPDC Terminal - Motor de ingesta v0.7
-Fuentes Externas + Fuentes Estatales RPDC -> IA (Gemini / Groq)
--> Tabla `events` (SUCESOS únicos sin duplicados, con event_code y sentiment regularizado)
--> Tabla `news_wire` (NOTICIARIOS externos en `EXTERNAL` y propaganda estatal en `DPRK_STATE`, vinculados por `event_id`)
-+ Sincronización de `market_indicators` y `tracked_entities` (OpenSanctions RPDC).
+RPDC Terminal - Motor de ingesta v0.6
+RSS + GDELT -> IA (Gemini / Groq) -> Consolidación de Sucesos (`events`)
+-> Supabase `news_wire` (con `event_id`) + `geo_events`
++ Sincronización de `market_indicators` (Frankfurter FX + menciones KPW/won en noticias)
++ Sincronización de `tracked_entities` (OpenSanctions RPDC) y cruce con noticias.
 """
 from __future__ import annotations
 
@@ -15,12 +15,11 @@ import html
 import io
 import json
 import logging
-import math
 import os
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import feedparser
@@ -37,23 +36,10 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("ingest")
 
-# Fuentes externas / OSINT (canal EXTERNAL -> participan en SUCESOS + NOTICIARIOS)
-EXTERNAL_FEEDS = [
-    {"name": "Yonhap NK", "url": "https://en.yna.co.kr/RSS/nk.xml", "filter": False, "channel": "EXTERNAL"},
-    {"name": "Yonhap", "url": "https://en.yna.co.kr/RSS/news.xml", "filter": True, "channel": "EXTERNAL"},
-    {"name": "Daily NK", "url": "https://www.dailynk.com/english/feed/", "filter": False, "channel": "EXTERNAL"},
-    {"name": "38 North", "url": "https://www.38north.org/feed/", "filter": False, "channel": "EXTERNAL"},
-    {"name": "RFA Korea", "url": "https://www.rfa.org/english/news/korea/rss.xml", "filter": False, "channel": "EXTERNAL"},
-    {"name": "VOA Korean", "url": "https://www.voakorea.com/api/zq$omekvi", "filter": False, "channel": "EXTERNAL"},
-    {"name": "Korea Herald", "url": "https://www.koreaherald.com/common/rss_xml.php?ct=102", "filter": True, "channel": "EXTERNAL"},
-    {"name": "Korea Times", "url": "https://www.koreatimes.co.kr/www/rss/nation.xml", "filter": True, "channel": "EXTERNAL"},
-]
-
-# Fuentes oficiales / propaganda RPDC (canal DPRK_STATE -> apartado aislado de análisis de discurso)
-DPRK_STATE_FEEDS = [
-    {"name": "KCNA Watch", "url": "https://kcnawatch.org/feed/", "filter": False, "channel": "DPRK_STATE"},
-    {"name": "Rodong Sinmun (Mirror)", "url": "https://rodong.rep.kp/en/index.php?rss=1", "filter": False, "channel": "DPRK_STATE"},
-    {"name": "KCNA (Mirror)", "url": "https://kcna.kp/en/rss.xml", "filter": False, "channel": "DPRK_STATE"},
+FEEDS = [
+    {"name": "Yonhap NK", "url": "https://en.yna.co.kr/RSS/nk.xml", "filter": False},
+    {"name": "Yonhap", "url": "https://en.yna.co.kr/RSS/news.xml", "filter": True},
+    {"name": "Daily NK", "url": "https://www.dailynk.com/english/feed/", "filter": False},
 ]
 
 GDELT_QUERIES = [
@@ -64,20 +50,20 @@ GDELT_TIMESPAN = os.getenv("GDELT_TIMESPAN", "3h")
 GDELT_GAP_SECONDS = int(os.getenv("GDELT_GAP_SECONDS", "20"))
 
 KEYWORDS = re.compile(
-    r"north korea|dprk|pyongyang|kim jong|korean peninsula|kcna|rodong|북한|조선",
+    r"north korea|dprk|pyongyang|kim jong|korean peninsula|kcna|북한|조선",
     re.IGNORECASE,
 )
 
-MAX_NEW_PER_RUN = int(os.getenv("MAX_NEW_PER_RUN", "50"))
+MAX_NEW_PER_RUN = int(os.getenv("MAX_NEW_PER_RUN", "40"))
 AI_BATCH_SIZE = 8
 AI_ORDER = [p.strip() for p in os.getenv("AI_ORDER", "gemini,groq").split(",") if p.strip()]
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 DRY_RUN = os.getenv("DRY_RUN") == "1"
-HTTP_TIMEOUT = 20
+HTTP_TIMEOUT = 25
 BROWSER_UA = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
-    "Accept": "application/rss+xml, application/xml, text/xml, application/json, */*",
+    "Accept": "application/rss+xml, application/xml, text/xml, text/csv, application/json, */*",
 }
 
 CATEGORIES = {
@@ -88,31 +74,34 @@ BILATERAL = {"CN", "RU", "US", "KR", "JP", "UN", "NONE"}
 ALERT_MAP = {0: 0, 1: 1, 2: 2, 3: 3}
 
 SYSTEM_PROMPT = """Eres analista OSINT especializado en Corea del Norte (RPDC).
-Recibes una lista JSON de artículos (id, source, channel, title, snippet).
-- Si channel == "DPRK_STATE", es material oficial / propaganda del Estado norcoreano (KCNA, Rodong Sinmun, etc.). Analízalo con objetividad fría para su archivo de propaganda: relevant=true (salvo spam ajeno), traduce/sintetiza sin repetir hipérboles propagandísticas como hechos probados, y mantén sentiment_score cercano a 0.0 salvo retórica explícitamente amenazante o de cooperación.
-- Si channel == "EXTERNAL", evalúa si trata de la RPDC o su entorno estratégico.
+Recibes un objeto JSON con:
+- "active_events": lista de sucesos ya abiertos en las últimas 72h (id, event_code, title, summary, category, bilateral_tag, place).
+- "items": lista de artículos nuevos (id, source, title, snippet), en cualquier idioma.
 
-RÚBRICA ESTRICTA Y REGULARIZADA DE sentiment_score (-0.85 a +0.85):
-- +0.40 a +0.75: acuerdo formal verificable, apertura fronteriza/comercial real o distensión diplomática concreta.
-- +0.10 a +0.35: contacto diplomático constructivo, visita oficial rutinaria o gesto menor de cooperación.
-- -0.15 a +0.15: cobertura rutinaria, declaraciones verbales estándar, análisis o movimientos habituales sin escalada directa.
-- -0.45 a -0.20: lanzamiento de misil de corto alcance/proyectil rutinario, maniobra militar con tensión moderada, nueva sanción puntual o retórica hostil estándar.
-- -0.85 a -0.50: prueba nuclear, lanzamiento ICBM/SLBM de alto impacto, incidente armado con víctimas o ruptura grave de seguridad.
-Evita extremos absolutos (-1.0 o +1.0) salvo eventos históricos excepcionales.
+Tu misión es clasificar cada artículo y decidir si pertenece a un suceso activo ya existente o si abre un suceso nuevo.
+REGLAS DE AGRUPACIÓN DE SUCESOS:
+1. Si varios artículos hablan del MISMO hecho concreto (por ejemplo, el mismo lanzamiento de misiles/proyectiles hacia el mar del Este o la misma visita/reunión), asígnales el MISMO `match_event_id` (si ya existe en `active_events`) o el MISMO `event_group_key` (slug corto en inglés, ej. "dprk-east-sea-missile-launch") si se crea un suceso nuevo dentro de este mismo lote.
+2. Si un artículo aporta INFORMACIÓN NUEVA sobre ese mismo suceso (alcance, trayectoria, hora, número de proyectiles, reacción confirmada del mismo hecho), pon `adds_new_info: true` y redacta en `event_summary_es` un resumen general consolidado del suceso que integre el dato nuevo sin repetir titulares. Si no aporta info nueva (mera repetición), pon `adds_new_info: false`.
+3. Si el artículo es una CONTESTACIÓN, REACCIÓN o RESPUESTA de otro actor o ángulo distinto (por ejemplo, una reacción oficial de China con `bilateral_tag: "CN"` o una reunión diplomática posterior), NO lo fusiones en el suceso del lanzamiento: asígnale un `event_group_key` o `match_event_id` distinto para que quede como suceso separado.
 
-Devuelve SOLO un objeto JSON con la forma {"items":[...]}, un elemento por artículo, con:
+Devuelve SOLO un objeto JSON con la forma {"items":[...]}, un elemento por artículo en "items", con:
 - id: el mismo id recibido
-- relevant: true si aplica; false si es ruido
-- event_key: clave corta de suceso real en inglés (ej. "dprk-short-range-missile-launch-dec2026" o "us-rok-ncg-meeting-7th") para agrupar noticias que cubren el MISMO hecho real. Si es propaganda estatal genérica sin hecho externo concreto, usa "dprk-state-propaganda".
-- event_title_es: título canónico breve y objetivo del suceso (máx. 130 chars)
+- relevant: true si trata realmente de la RPDC o de sus relaciones exteriores/economía/seguridad; false si es ruido
 - title_es: título traducido al español (máx. 160 caracteres)
-- summary_es: resumen factual en español, 1-2 frases, sin opinión
+- summary_es: resumen factual breve del artículo en español, 1-2 frases, sin opinión
 - category: una de MILITARY, DIPLOMACY, ECONOMY, TRADE, SANCTIONS, POLITICS_INTERNAL, HUMAN_RIGHTS, OTHER
-- bilateral_tag: CN, RU, US, KR, JP, UN o NONE
-- sentiment_score: número decimal regularizado entre -0.85 y +0.85
-- alert_level: entero 0 a 3
-- place: lugar físico donde OCURRE el evento en sí (en inglés, ej. "Pyongyang", "Sohae", "Dandong", "Sea of Japan"). NUNCA pongas "Seoul" ni "Washington" solo porque anuncien un lanzamiento norcoreano.
-- lat, lon: coordenadas decimales aproximadas de place, o null si place es null."""
+- bilateral_tag: país/actor externo principal de la noticia: CN, RU, US, KR, JP, UN o NONE
+- sentiment_score: número de -1.0 a 1.0 (-1 = hostil/escalada, 0 = neutro, 1 = cooperación/distensión)
+- alert_level: entero 0 a 3 (0 = informativo, 1 = a vigilar, 2 = relevante, 3 = crítico: lanzamiento de misil, prueba nuclear, incidente armado)
+- place: lugar físico donde OCURRE el evento en sí (en inglés, ej. "Pyongyang", "Sohae", "Dandong", "Sea of Japan").
+  REGLA ESTRICTA: NUNCA pongas "Seoul" ni "Washington" solo porque el ejército surcoreano o el Pentágono anuncien un lanzamiento de misil norcoreano. Si el misil sale de Corea del Norte y no se especifica base, usa "Pyongyang" o null. Pon null si es una declaración diplomática genérica sin sede física clara.
+- lat, lon: coordenadas decimales aproximadas de ese lugar, o null si place es null o no estás seguro
+- match_event_id: entero con el `id` de `active_events` si pertenece a ese suceso existente, o null
+- event_group_key: slug corto en minúsculas (ej. "dprk-missile-east-sea") para agrupar artículos del mismo suceso nuevo en este lote, o null
+- event_title_es: título general del suceso (máx. 120 caracteres)
+- event_summary_es: resumen general consolidado del suceso (2-3 frases)
+- adds_new_info: booleano (true si aporta información nueva al suceso, false si solo repite lo ya conocido)
+No inventes datos que no estén en el título o el snippet."""
 
 _TRACKING = {"fbclid", "gclid", "ref", "ref_src", "cmpid", "mc_cid", "mc_eid"}
 
@@ -143,25 +132,16 @@ def url_hash(url: str) -> str:
 
 def clean_title_tokens(title: str) -> list[str]:
     t = re.sub(r"\[[^\]]*\]|\([^\)]*\)", " ", (title or "").lower())
-    t = re.sub(r"^(yonhap|daily nk|kcna|rodong|reuters|ap|afp|urgent|lead|update)\s*[:\-–—]\s*", "", t)
+    t = re.sub(r"^(yonhap|daily nk|kcna|reuters|ap|afp|urgent|lead|update)\s*[:\-–—]\s*", "", t)
     t = re.sub(r"[^a-z0-9áéíóúüñ\s]", " ", t)
     return [w for w in t.split() if len(w) > 2 and w not in _STOPWORDS]
 
 
-def slugify_event_key(raw_key: str, fallback_title: str) -> str:
-    base = re.sub(r"[^a-z0-9]+", "-", (raw_key or "").strip().lower()).strip("-")
-    if len(base) >= 6:
-        return base[:70]
-    toks = sorted(set(clean_title_tokens(fallback_title)))[:5]
-    return ("-".join(toks) or "dprk-event")[:70]
-
-
-def regularize_sentiment(val: float) -> float:
-    """Comprime extremos de forma suave y acota a [-0.85, +0.85] para evitar picos artificiales."""
-    clipped = max(-1.0, min(1.0, float(val)))
-    # Compresión suave: 0.72 * tanh(1.15 * x)
-    smooth = 0.72 * math.tanh(1.15 * clipped)
-    return round(max(-0.85, min(0.85, smooth)), 2)
+def cluster_key(title: str) -> str:
+    top_tokens = sorted(set(clean_title_tokens(title)))[:6]
+    if not top_tokens:
+        return hashlib.sha256((title or "").strip().lower().encode()).hexdigest()[:16]
+    return hashlib.sha256(" ".join(top_tokens).encode()).hexdigest()[:16]
 
 
 def clean_text(raw: str, limit: int = 600) -> str:
@@ -174,15 +154,7 @@ def utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def make_article(
-    source: str,
-    url: str,
-    title: str,
-    snippet: str,
-    published_iso: str | None,
-    lang: str | None,
-    channel: str = "EXTERNAL",
-):
+def make_article(source: str, url: str, title: str, snippet: str, published_iso: str | None, lang: str | None):
     url = normalize_url(url)
     clean_t = clean_text(title, 300)
     return {
@@ -193,7 +165,6 @@ def make_article(
         "snippet": clean_text(snippet),
         "published_at": published_iso or utcnow_iso(),
         "lang": lang,
-        "feed_channel": channel,
     }
 
 
@@ -204,7 +175,7 @@ def dedupe_in_memory(articles: list[dict]) -> list[dict]:
     kept_norms: list[str] = []
     for art in by_url:
         norm = " ".join(clean_title_tokens(art["title"]))
-        if norm and any(difflib.SequenceMatcher(None, norm, prev).ratio() >= 0.88 for prev in kept_norms):
+        if norm and any(difflib.SequenceMatcher(None, norm, prev).ratio() >= 0.86 for prev in kept_norms):
             continue
         kept.append(art)
         if norm:
@@ -217,17 +188,16 @@ def fetch_rss(feed: dict) -> list[dict]:
     r.raise_for_status()
     parsed = feedparser.parse(r.content)
     out = []
-    channel = feed.get("channel", "EXTERNAL")
     for e in parsed.entries:
         link, title = e.get("link"), e.get("title")
         if not link or not title:
             continue
-        snippet = e.get("summary", "") or e.get("description", "") or ""
-        if feed.get("filter") and not KEYWORDS.search(f"{title} {snippet}"):
+        snippet = e.get("summary", "") or ""
+        if feed["filter"] and not KEYWORDS.search(f"{title} {snippet}"):
             continue
         ts = e.get("published_parsed") or e.get("updated_parsed")
         pub = datetime(*ts[:6], tzinfo=timezone.utc).isoformat() if ts else None
-        out.append(make_article(feed["name"], link, title, snippet, pub, None, channel=channel))
+        out.append(make_article(feed["name"], link, title, snippet, pub, None))
     return out
 
 
@@ -236,7 +206,7 @@ def fetch_gdelt(name: str, query: str) -> list[dict]:
         "query": query,
         "mode": "ArtList",
         "format": "json",
-        "maxrecords": 40,
+        "maxrecords": 45,
         "sort": "DateDesc",
         "timespan": GDELT_TIMESPAN,
     }
@@ -260,17 +230,7 @@ def fetch_gdelt(name: str, query: str) -> list[dict]:
             pub = datetime.strptime(a["seendate"], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc).isoformat()
         except (KeyError, ValueError):
             pub = None
-        out.append(
-            make_article(
-                f"{name} · {a.get('domain', '?')}",
-                a["url"],
-                a["title"],
-                "",
-                pub,
-                a.get("language"),
-                channel="EXTERNAL",
-            )
-        )
+        out.append(make_article(f"{name} · {a.get('domain', '?')}", a["url"], a["title"], "", pub, a.get("language")))
     return out
 
 
@@ -281,7 +241,7 @@ def collect_articles() -> tuple[list[dict], dict]:
     def record(name: str, fn, *args, optional: bool = False) -> None:
         try:
             got = fn(*args)
-            log.info("%-22s %3d items", name, len(got))
+            log.info("%-18s %3d items", name, len(got))
             articles.extend(got)
             sources[name] = {"ok": True, "items": len(got), "optional": optional}
         except Exception as exc:
@@ -293,15 +253,12 @@ def collect_articles() -> tuple[list[dict], dict]:
                 log.warning("%s falló: %s", name, exc)
                 sources[name] = {"ok": False, "items": 0, "optional": optional, "error": err_msg}
 
-    for feed in EXTERNAL_FEEDS:
+    for feed in FEEDS:
         record(feed["name"], fetch_rss, feed, optional=False)
-
-    for feed in DPRK_STATE_FEEDS:
-        record(feed["name"], fetch_rss, feed, optional=True)
 
     gdelt_queries = [] if os.getenv("ENABLE_GDELT", "1") == "0" else GDELT_QUERIES
     for i, (name, query) in enumerate(gdelt_queries):
-        time.sleep(GDELT_GAP_SECONDS if i else 4)
+        time.sleep(GDELT_GAP_SECONDS if i else 5)
         record(name, fetch_gdelt, name, query, optional=True)
 
     return articles, sources
@@ -326,6 +283,30 @@ def filter_existing(sb, articles: list[dict]) -> list[dict]:
     return [a for a in articles if a["url_hash"] not in seen]
 
 
+def insert_rows(sb, rows: list[dict]) -> None:
+    for i in range(0, len(rows), 50):
+        sb.table("news_wire").upsert(rows[i : i + 50], on_conflict="url_hash", ignore_duplicates=True).execute()
+
+
+def fetch_active_events(sb) -> list[dict]:
+    if DRY_RUN or sb is None:
+        return []
+    try:
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=72)).isoformat()
+        res = (
+            sb.table("events")
+            .select("id, event_code, title, summary, category, bilateral_tag, place, alert_level, sentiment_score, source_count, last_updated_at")
+            .gte("last_updated_at", cutoff)
+            .order("last_updated_at", desc=True)
+            .limit(40)
+            .execute()
+        )
+        return res.data or []
+    except Exception as exc:
+        log.warning("No se pudieron leer sucesos activos de `events`: %s", exc)
+        return []
+
+
 def is_false_reporting_capital(title: str, place: str) -> bool:
     p = place.strip().lower()
     t = title.lower()
@@ -335,103 +316,10 @@ def is_false_reporting_capital(title: str, place: str) -> bool:
     return False
 
 
-def sync_events_and_link_rows(sb, rows: list[dict]) -> int:
-    """Agrupa noticias externas en SUCESOS únicos (`events`) y asigna `event_id` a cada fila de `news_wire`."""
-    external_rows = [r for r in rows if r.get("feed_channel") == "EXTERNAL" and r.get("is_relevant")]
-    if not external_rows:
-        return 0
-
-    # Cargar sucesos recientes de las últimas 72h para reutilizar el mismo event_code ante noticias repetidas
-    existing_events: list[dict] = []
-    if not DRY_RUN and sb is not None:
-        ev_res = sb.table("events").select("*").order("last_updated_at", desc=True).limit(120).execute()
-        existing_events = ev_res.data or []
-
-    by_code = {e.get("event_code"): e for e in existing_events if e.get("event_code")}
-    created_count = 0
-
-    for r in external_rows:
-        meta = r.get("ai_meta") or {}
-        ev_code = slugify_event_key(meta.get("event_key") or "", r.get("title") or "")
-        ev_title = clean_text(meta.get("event_title_es") or r.get("title") or "", 140)
-        place = meta.get("place")
-        lat = meta.get("lat")
-        lon = meta.get("lon")
-        clean_place = clean_text(str(place), 120) if place else None
-        if clean_place and is_false_reporting_capital(r.get("title") or "", clean_place):
-            clean_place, lat, lon = None, None, None
-
-        # Buscar coincidencia por event_code o similitud fuerte de título reciente
-        matched = by_code.get(ev_code)
-        if not matched:
-            cand_norm = " ".join(clean_title_tokens(ev_title))
-            for prev in existing_events:
-                prev_norm = " ".join(clean_title_tokens(prev.get("title") or ""))
-                if cand_norm and prev_norm and difflib.SequenceMatcher(None, cand_norm, prev_norm).ratio() >= 0.72:
-                    matched = prev
-                    break
-
-        if matched:
-            new_cnt = int(matched.get("source_count") or 1) + 1
-            # Promedio ponderado suavizado para que el sentiment del suceso no oscile bruscamente
-            old_s = float(matched.get("sentiment_score") or 0.0)
-            new_s = regularize_sentiment((old_s * (new_cnt - 1) + float(r.get("sentiment_score") or 0.0)) / new_cnt)
-            new_alert = max(int(matched.get("alert_level") or 0), int(r.get("alert_level") or 0))
-            upd_payload = {
-                "source_count": new_cnt,
-                "sentiment_score": new_s,
-                "alert_level": new_alert,
-                "last_updated_at": r.get("published_at") or utcnow_iso(),
-            }
-            if matched.get("lat") is None and lat is not None and lon is not None and clean_place:
-                upd_payload.update({"place": clean_place, "lat": float(lat), "lon": float(lon)})
-
-            if not DRY_RUN and sb is not None and matched.get("id") is not None:
-                sb.table("events").update(upd_payload).eq("id", matched["id"]).execute()
-                r["event_id"] = matched["id"]
-            matched.update(upd_payload)
-        else:
-            ins_payload = {
-                "event_code": ev_code,
-                "title": ev_title,
-                "summary": r.get("summary"),
-                "category": r.get("category") or "OTHER",
-                "bilateral_tag": r.get("bilateral_tag") or "NONE",
-                "sentiment_score": regularize_sentiment(float(r.get("sentiment_score") or 0.0)),
-                "alert_level": int(r.get("alert_level") or 0),
-                "place": clean_place,
-                "lat": float(lat) if (clean_place and lat is not None) else None,
-                "lon": float(lon) if (clean_place and lon is not None) else None,
-                "source_count": 1,
-                "first_seen_at": r.get("published_at") or utcnow_iso(),
-                "last_updated_at": r.get("published_at") or utcnow_iso(),
-            }
-            if not DRY_RUN and sb is not None:
-                ins_res = sb.table("events").upsert(ins_payload, on_conflict="event_code").execute()
-                if ins_res.data:
-                    ev_row = ins_res.data[0]
-                    r["event_id"] = ev_row.get("id")
-                    existing_events.insert(0, ev_row)
-                    by_code[ev_row.get("event_code")] = ev_row
-                    created_count += 1
-
-    return created_count
-
-
-def insert_rows(sb, rows: list[dict]) -> None:
-    for i in range(0, len(rows), 50):
-        sb.table("news_wire").upsert(rows[i : i + 50], on_conflict="url_hash", ignore_duplicates=True).execute()
-
-
 def build_geo_payloads(sb, rows: list[dict]) -> list[dict]:
-    """Genera eventos geográficos deduplicados a partir de SUCESOS únicos con coordenadas."""
-    seen_event_ids: set = set()
     candidates: list[tuple[dict, str, float, float]] = []
     for r in rows:
-        if r.get("feed_channel") != "EXTERNAL" or not r.get("is_relevant"):
-            continue
-        ev_id = r.get("event_id")
-        if ev_id is not None and ev_id in seen_event_ids:
+        if not r.get("is_relevant"):
             continue
         meta = r.get("ai_meta") or {}
         place = meta.get("place")
@@ -446,8 +334,6 @@ def build_geo_payloads(sb, rows: list[dict]) -> list[dict]:
             except (TypeError, ValueError):
                 continue
             if -90.0 <= f_lat <= 90.0 and -180.0 <= f_lon <= 180.0:
-                if ev_id is not None:
-                    seen_event_ids.add(ev_id)
                 candidates.append((r, clean_p, f_lat, f_lon))
 
     if not candidates:
@@ -525,8 +411,6 @@ def sync_market_indicators(sb, rows: list[dict]) -> int:
 
     kpw_pattern = re.compile(r"(\d[\d,]{2,6})\s*(?:won|kpw)", re.IGNORECASE)
     for art in rows:
-        if art.get("feed_channel") != "EXTERNAL":
-            continue
         txt = f"{art.get('title', '')} {art.get('summary', '')}"
         m = kpw_pattern.search(txt)
         if m:
@@ -582,10 +466,7 @@ def _load_opensanctions_kp(limit_rows: int = 300) -> list[dict]:
                     continue
                 if "kp" in countries or "dprk" in datasets or "north_korea" in datasets:
                     schema = (row.get("schema") or "Entity").upper()
-                    etype = (
-                        "ORG" if "COMPANY" in schema or "ORG" in schema
-                        else ("PER" if "PERSON" in schema else ("VESSEL" if "VESSEL" in schema else "ENTITY"))
-                    )
+                    etype = "ORG" if "COMPANY" in schema or "ORG" in schema else ("PER" if "PERSON" in schema else ("VESSEL" if "VESSEL" in schema else "ENTITY"))
                     entities.append({
                         "entity_key": ent_id[:80],
                         "name": name,
@@ -644,8 +525,6 @@ def sync_tracked_entities(sb, recent_rows: list[dict]) -> int:
 
     matched_updates = 0
     for art in recent_rows:
-        if art.get("feed_channel") != "EXTERNAL":
-            continue
         haystack = f"{art.get('title', '')} {art.get('summary', '')}".lower()
         if not haystack.strip():
             continue
@@ -732,35 +611,56 @@ def validate_item(it: dict) -> dict:
     lat, lon = it.get("lat"), it.get("lon")
     lat = _num(lat, -90, 90, None) if lat is not None else None
     lon = _num(lon, -180, 180, None) if lon is not None else None
-    raw_sent = _num(it.get("sentiment_score"), -1.0, 1.0, 0.0)
+
+    match_id = it.get("match_event_id")
+    try:
+        match_id = int(match_id) if match_id is not None else None
+    except (TypeError, ValueError):
+        match_id = None
+
+    raw_grp = str(it.get("event_group_key") or "").strip().lower()
+    grp_key = re.sub(r"[^a-z0-9\-]+", "-", raw_grp).strip("-")[:60] or None
+
     return {
         "relevant": bool(it.get("relevant", True)),
-        "event_key": str(it.get("event_key") or ""),
-        "event_title_es": clean_text(str(it.get("event_title_es") or ""), 140),
         "title_es": clean_text(str(it.get("title_es") or ""), 200),
         "summary_es": clean_text(str(it.get("summary_es") or ""), 500),
         "category": cat if cat in CATEGORIES else "OTHER",
         "bilateral_tag": bil if bil in BILATERAL else "NONE",
-        "sentiment_score": regularize_sentiment(raw_sent),
+        "sentiment_score": round(_num(it.get("sentiment_score"), -1, 1, 0.0), 2),
         "alert_level": ALERT_MAP[alert],
         "place": it.get("place"),
         "lat": lat,
         "lon": lon,
+        "match_event_id": match_id,
+        "event_group_key": grp_key,
+        "event_title_es": clean_text(str(it.get("event_title_es") or it.get("title_es") or ""), 140),
+        "event_summary_es": clean_text(str(it.get("event_summary_es") or it.get("summary_es") or ""), 700),
+        "adds_new_info": bool(it.get("adds_new_info", True)),
     }
 
 
-def classify_batch(batch: list[dict]) -> tuple[dict[str, dict], str]:
+def classify_batch(batch: list[dict], active_events: list[dict]) -> tuple[dict[str, dict], str]:
+    compact_events = [
+        {
+            "id": ev.get("id"),
+            "event_code": ev.get("event_code"),
+            "title": ev.get("title"),
+            "summary": (ev.get("summary") or "")[:240],
+            "category": ev.get("category"),
+            "bilateral_tag": ev.get("bilateral_tag"),
+            "place": ev.get("place"),
+        }
+        for ev in active_events[:25]
+    ]
     payload = json.dumps(
-        [
-            {
-                "id": a["url_hash"],
-                "source": a["source"],
-                "channel": a.get("feed_channel", "EXTERNAL"),
-                "title": a["title"],
-                "snippet": a["snippet"],
-            }
-            for a in batch
-        ],
+        {
+            "active_events": compact_events,
+            "items": [
+                {"id": a["url_hash"], "source": a["source"], "title": a["title"], "snippet": a["snippet"]}
+                for a in batch
+            ],
+        },
         ensure_ascii=False,
     )
     last_err = None
@@ -779,10 +679,9 @@ def classify_batch(batch: list[dict]) -> tuple[dict[str, dict], str]:
     raise RuntimeError(f"Todos los proveedores de IA fallaron: {last_err}")
 
 
-def build_row(article: dict, ai: dict, provider: str) -> dict:
+def build_row(article: dict, ai: dict, provider: str, event_id: int | None = None) -> dict:
     final_title = ai["title_es"] or article["title"]
-    channel = article.get("feed_channel", "EXTERNAL")
-    ev_key = "dprk-state-propaganda" if channel == "DPRK_STATE" else slugify_event_key(ai.get("event_key") or "", final_title)
+    grp_key = ai.get("event_group_key") or cluster_key(final_title)
     return {
         "source": article["source"],
         "url": article["url"],
@@ -791,23 +690,139 @@ def build_row(article: dict, ai: dict, provider: str) -> dict:
         "summary": ai["summary_es"] or article["snippet"],
         "published_at": article["published_at"],
         "lang": article["lang"],
-        "feed_channel": channel,
-        "event_id": None,
         "category": ai["category"],
         "bilateral_tag": ai["bilateral_tag"],
         "sentiment_score": ai["sentiment_score"],
         "alert_level": ai["alert_level"],
         "is_relevant": ai["relevant"],
+        "event_id": event_id,
+        "feed_channel": "DPRK_STATE" if "kcna" in article["source"].lower() else "EXTERNAL",
         "ai_meta": {
             "provider": provider,
             "title_original": article["title"],
             "place": ai["place"],
             "lat": ai["lat"],
             "lon": ai["lon"],
-            "event_key": ev_key,
+            "cluster_key": cluster_key(final_title),
+            "event_key": grp_key,
             "event_title_es": ai.get("event_title_es") or final_title,
+            "adds_new_info": ai.get("adds_new_info", True),
         },
     }
+
+
+def reconcile_and_link_events(sb, paired_items: list[tuple[dict, dict]], active_events: list[dict]) -> list[dict]:
+    """
+    Agrupa artículos relevantes en sucesos existentes o nuevos:
+    - Si coincide con un suceso activo o del mismo lote, enlaza `event_id` y actualiza `summary` si `adds_new_info` es True.
+    - Si es una contestación de otro actor o hecho distinto, crea su propio suceso en `events`.
+    """
+    rows: list[dict] = []
+    if DRY_RUN or sb is None:
+        for art, ai in paired_items:
+            rows.append(build_row(art, ai, ai.get("_provider", "dry"), event_id=ai.get("match_event_id")))
+        return rows
+
+    events_by_id: dict[int, dict] = {}
+    events_by_code: dict[str, dict] = {}
+    for ev in active_events:
+        if ev.get("id") is not None:
+            eid = int(ev["id"])
+            events_by_id[eid] = ev
+            if ev.get("event_code"):
+                events_by_code[str(ev["event_code"])] = ev
+
+    batch_created_by_key: dict[str, int] = {}
+
+    def _create_event(art: dict, ai: dict) -> int | None:
+        base_title = ai.get("event_title_es") or ai.get("title_es") or art["title"]
+        base_summary = ai.get("event_summary_es") or ai.get("summary_es") or art.get("snippet") or ""
+        grp = ai.get("event_group_key") or cluster_key(base_title)
+        short_hash = hashlib.sha256(f"{grp}:{art['url_hash']}".encode()).hexdigest()[:4].upper()
+        ev_code = f"EVT-{short_hash}"
+
+        payload = {
+            "event_code": ev_code,
+            "title": clean_text(base_title, 160),
+            "summary": clean_text(base_summary, 800),
+            "category": ai["category"],
+            "bilateral_tag": ai["bilateral_tag"],
+            "sentiment_score": ai["sentiment_score"],
+            "alert_level": int(ai["alert_level"]),
+            "place": clean_text(str(ai["place"]), 120) if ai.get("place") else None,
+            "lat": ai.get("lat"),
+            "lon": ai.get("lon"),
+            "first_seen_at": art["published_at"],
+            "last_updated_at": art["published_at"],
+            "source_count": 1,
+        }
+        try:
+            res = sb.table("events").insert(payload).execute()
+            created = (res.data or [None])[0]
+            if created and created.get("id") is not None:
+                eid = int(created["id"])
+                events_by_id[eid] = created
+                return eid
+        except Exception as exc:
+            log.warning("No se pudo crear suceso en `events`: %s", exc)
+        return None
+
+    def _update_existing_event(eid: int, art: dict, ai: dict) -> None:
+        ev = events_by_id.get(eid)
+        if not ev:
+            return
+        cur_count = int(ev.get("source_count") or 1) + 1
+        cur_alert = max(int(ev.get("alert_level") or 0), int(ai["alert_level"]))
+        prev_sent = float(ev.get("sentiment_score") or 0.0)
+        new_sent = round(((prev_sent * (cur_count - 1)) + float(ai["sentiment_score"])) / cur_count, 2)
+        new_sent = max(-0.85, min(0.85, new_sent))
+
+        update_data: dict = {
+            "source_count": cur_count,
+            "alert_level": cur_alert,
+            "sentiment_score": new_sent,
+            "last_updated_at": art["published_at"],
+        }
+
+        if ai.get("adds_new_info") and ai.get("event_summary_es"):
+            candidate_sum = clean_text(ai["event_summary_es"], 850)
+            old_sum = (ev.get("summary") or "").strip()
+            if candidate_sum and candidate_sum.lower() not in old_sum.lower():
+                update_data["summary"] = candidate_sum if len(candidate_sum) >= len(old_sum) else clean_text(f"{old_sum} {candidate_sum}", 850)
+
+        try:
+            res = sb.table("events").update(update_data).eq("id", eid).execute()
+            if res.data:
+                events_by_id[eid] = res.data[0]
+            else:
+                ev.update(update_data)
+        except Exception as exc:
+            log.warning("No se pudo actualizar suceso #%s: %s", eid, exc)
+
+    for art, ai in paired_items:
+        provider = ai.get("_provider", "ai")
+        if not ai.get("relevant", True):
+            rows.append(build_row(art, ai, provider, event_id=None))
+            continue
+
+        target_eid: int | None = None
+        match_id = ai.get("match_event_id")
+        grp_key = ai.get("event_group_key")
+
+        if match_id and int(match_id) in events_by_id:
+            target_eid = int(match_id)
+            _update_existing_event(target_eid, art, ai)
+        elif grp_key and grp_key in batch_created_by_key:
+            target_eid = batch_created_by_key[grp_key]
+            _update_existing_event(target_eid, art, ai)
+        else:
+            target_eid = _create_event(art, ai)
+            if target_eid and grp_key:
+                batch_created_by_key[grp_key] = target_eid
+
+        rows.append(build_row(art, ai, provider, event_id=target_eid))
+
+    return rows
 
 
 def log_run(sb, run: dict) -> None:
@@ -844,21 +859,30 @@ def run_pipeline(sb, run: dict) -> None:
         log.info("Limito a %d de %d nuevos (el resto entra en la siguiente ejecución)", MAX_NEW_PER_RUN, len(new))
         new = new[:MAX_NEW_PER_RUN]
 
+    active_events = fetch_active_events(sb)
     rows: list[dict] = []
     if new:
         failed_batches = 0
         for i in range(0, len(new), AI_BATCH_SIZE):
             batch = new[i : i + AI_BATCH_SIZE]
             try:
-                results, provider = classify_batch(batch)
+                results, provider = classify_batch(batch, active_events)
             except Exception as exc:
                 failed_batches += 1
                 log.error("Lote sin clasificar, se reintentará en la próxima ejecución: %s", exc)
                 continue
+            paired: list[tuple[dict, dict]] = []
             for art in batch:
                 ai = results.get(art["url_hash"])
                 if ai:
-                    rows.append(build_row(art, ai, provider))
+                    ai_copy = dict(ai)
+                    ai_copy["_provider"] = provider
+                    paired.append((art, ai_copy))
+            batch_rows = reconcile_and_link_events(sb, paired, active_events)
+            rows.extend(batch_rows)
+            if not DRY_RUN and sb is not None and batch_rows:
+                insert_rows(sb, batch_rows)
+                active_events = fetch_active_events(sb)
             time.sleep(2)
 
         relevant = sum(r["is_relevant"] for r in rows)
@@ -871,21 +895,12 @@ def run_pipeline(sb, run: dict) -> None:
         run["ai"] = ai_counts
 
         if DRY_RUN:
-            sync_events_and_link_rows(None, rows)
             for r in rows:
                 print(json.dumps(r, ensure_ascii=False, indent=2))
         elif rows:
-            try:
-                ev_n = sync_events_and_link_rows(sb, rows)
-                if ev_n:
-                    log.info("Creados %d sucesos nuevos en events", ev_n)
-            except Exception as exc:
-                log.warning("No se pudo sincronizar events: %s", exc)
-
             insert_rows(sb, rows)
             run["inserted"] = len(rows)
-            log.info("Insertados %d en news_wire", len(rows))
-
+            log.info("Insertados/sincronizados %d en news_wire", len(rows))
             try:
                 geo_n = sync_geo_events(sb, rows)
                 if geo_n:
@@ -910,7 +925,7 @@ def run_pipeline(sb, run: dict) -> None:
     try:
         recent_for_match = rows
         if not recent_for_match and not DRY_RUN and sb is not None:
-            recent_res = sb.table("news_wire").select("title, summary, published_at, url, feed_channel").order("published_at", desc=True).limit(80).execute()
+            recent_res = sb.table("news_wire").select("title, summary, published_at, url").order("published_at", desc=True).limit(60).execute()
             recent_for_match = recent_res.data or []
         ent_n = sync_tracked_entities(sb, recent_for_match)
         if ent_n:
